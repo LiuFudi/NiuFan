@@ -116,6 +116,7 @@ class FakeMptHarness:
             "path": path,
             "req": req,
             "ioc_number": ioc,
+            "timeout": int(cmd.timeout),
             "action": action,
             "function": func,
             "page_version": page_ver,
@@ -198,6 +199,12 @@ def check_abi_and_parsing(check):
     check.case(
         ctypes.sizeof(fanhardware._MptIoctlHeader) == 12,
         "_MptIoctlHeader 大小为 12 字节",
+    )
+    check.case(
+        fanhardware._MptIoctlCommand.timeout.offset == 12
+        and fanhardware._MptConfigCommand.timeout.offset == 12
+        and fanhardware._MptIoctlCommand.reply_frame_buf_ptr.offset == 16,
+        "_MptIoctlCommand 与 _MptConfigCommand 的 timeout 偏移为 12、reply_frame_buf_ptr 偏移为 16",
     )
     check.case(
         fanhardware._MptIoctlCommand.mf.offset
@@ -374,16 +381,18 @@ def check_ioctl_protocol_and_caching(check):
                    "首次读取返回 57.0 C")
         check.case(
             len(harness.ioctl_calls) == 2
+            and harness.ioctl_calls[0]["timeout"] == 10
             and harness.ioctl_calls[0]["action"] == 0x00
             and harness.ioctl_calls[0]["function"] == 0x04
             and harness.ioctl_calls[0]["page_number"] == 7
             and harness.ioctl_calls[0]["page_type"] == 0
             and harness.ioctl_calls[0]["data_sge_offset"] == 7
+            and harness.ioctl_calls[1]["timeout"] == 10
             and harness.ioctl_calls[1]["action"] == 0x01
             and harness.ioctl_calls[1]["page_version"] == 5
             and harness.ioctl_calls[1]["page_length"] == 10
             and harness.ioctl_calls[1]["data_in_size"] == 40,
-            "首次查询按序发送 PAGE_HEADER 与 PAGE_READ_CURRENT 并携带正确字段",
+            "首次查询按序发送 PAGE_HEADER 与 PAGE_READ_CURRENT 并携带正确字段（含 timeout=10）",
         )
         check.case(
             len(harness.open_calls) == 1

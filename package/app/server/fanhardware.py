@@ -1523,6 +1523,7 @@ class _MptIoctlCommand(ctypes.Structure):
 
     _fields_ = [
         ("hdr", _MptIoctlHeader),
+        ("timeout", ctypes.c_uint32),
         ("reply_frame_buf_ptr", ctypes.c_void_p),
         ("data_in_buf_ptr", ctypes.c_void_p),
         ("data_out_buf_ptr", ctypes.c_void_p),
@@ -1612,6 +1613,7 @@ def _mpt_config_request(fd, ioc_number, action, page_version=0,
     cmd = _MptConfigCommand()
     cmd.hdr.ioc_number = ioc_number
     cmd.hdr.port_number = 0
+    cmd.timeout = 10
     cmd.reply_frame_buf_ptr = ctypes.addressof(reply_buf)
     cmd.max_reply_bytes = len(reply_buf)
     if data_buf is not None:
