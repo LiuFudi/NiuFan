@@ -157,7 +157,7 @@ def daemon_version(path):
 
 
 def changelog_version(path):
-    match = re.search(r"^##\s+\[([^\]]+)\]", read_text(path), re.M)
+    match = re.search(r"^##\s+\[(?!Unreleased\])([^\]]+)\]", read_text(path), re.M)
     return match.group(1) if match else None
 
 
@@ -186,9 +186,15 @@ def wanted_mode(name, is_dir):
     return 0o644
 
 
+def clear_owner(member):
+    member.uid = member.gid = 0
+    member.uname = member.gname = ""
+
+
 def normalise_tar(members, get_data, writer):
-    """Rewrite every member of a tar with the mode policy above."""
+    """Normalise permissions and strip the build host's user and group."""
     for member in members:
+        clear_owner(member)
         member.mode = wanted_mode(member.name, member.isdir())
         if member.isreg():
             payload = get_data(member)
@@ -417,8 +423,7 @@ def write_source_packages(root, outdir):
                     for arcname, path in items:
                         info = out.gettarinfo(
                             path, arcname="%s/%s" % (appname, arcname))
-                        info.uid = info.gid = 0
-                        info.uname = info.gname = ""
+                        clear_owner(info)
                         with open(path, "rb") as source:
                             out.addfile(info, source)
             os.replace(handle.name, target)
@@ -503,17 +508,8 @@ def stamp(source, target):
                               lambda m: m.group(1) + digest, manifest)
         blobs["manifest"] = manifest.encode("utf-8")
 
-    with tarfile.open(source, "r:gz") as outer:
-        members = outer.getmembers()
-        with tarfile.open(target, "w:gz", format=tarfile.GNU_FORMAT) as out:
-            for member in members:
-                member.mode = wanted_mode(member.name, member.isdir())
-                if member.name in blobs:
-                    payload = blobs[member.name]
-                    member.size = len(payload)
-                    out.addfile(member, io.BytesIO(payload))
-                else:
-                    out.addfile(member)
+    with tarfile.open(target, "w:gz", format=tarfile.GNU_FORMAT) as out:
+        normalise_tar(members, lambda m: blobs[m.name], out)
     return target
 
 
@@ -522,6 +518,10 @@ def cmd_stamp(args):
     print("stamp: %s 权限已归一（cmd/* 755，其余 644，目录 755），"
           "manifest checksum 已按新的 app.tgz 重算" % (args.output or args.fpk))
     return 0
+
+
+def has_owner_info(members):
+    return any(m.uname or m.gname or m.uid or m.gid for m in members)
 
 
 def cmd_fpk(args):
@@ -534,6 +534,7 @@ def cmd_fpk(args):
                 handle = outer.extractfile(member)
                 blobs[name] = handle.read() if handle else b""
 
+        check.case(not has_owner_info(outer.getmembers()), "外层不保留构建用户和组信息")
         check.case("manifest" in members, "包含 manifest")
         check.case("app.tgz" in members, "包含 app.tgz")
         symlinks = [m.name for m in members.values() if m.issym() or m.islnk()]
@@ -567,6 +568,7 @@ def cmd_fpk(args):
         with tarfile.open(fileobj=io.BytesIO(blobs.get("app.tgz", b"")),
                           mode="r:gz") as app:
             inner = app.getmembers()
+            check.case(not has_owner_info(inner), "app.tgz 不保留构建用户和组信息")
             names = {m.name for m in inner}
             inner_links = [m.name for m in inner if m.issym() or m.islnk()]
             inner_modes = ["%s=%o" % (m.name, m.mode) for m in inner

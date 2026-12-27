@@ -142,8 +142,8 @@ def check_pure_functions(fandiag, check):
                "UUID 只保留哈希（%s）" % uuid_hash)
     safe = fandiag.sanitise({
         "password": "hunter2",
-        "jwt_secret": "abcdef123456",
-        "api_token": "tok_live_123456",
+        "jwt_secret": "example-jwt",
+        "api_token": "example-token",
         "enabled": True,
         "nested": {"private_key": "-----BEGIN"},
     })

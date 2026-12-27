@@ -213,20 +213,20 @@ cd NiuFan
 1. **版本号交叉校验**：`package/manifest` 的 `version`、`app/server/fancontrold.py` 的
    `VERSION`、`CHANGELOG.md` 顶层条目、README 顶部徽章必须一致
 2. 从 `package/manifest` 读取 `appname`、`version` 与 `platform`（架构）
-3. 清理 `__pycache__` / `*.pyc` / 遗留 `.fpk`；外部收款码目录存在时重建内嵌模块，
-   不存在时使用仓库内已提交的 `donate-qr.js`
+3. 清理 `__pycache__` / `*.pyc` / 遗留 `.fpk`；通过 `NIUFAN_QR_DIR` 指定可读的收款码目录时，
+   用其中的图片重建内嵌模块。未指定或图片不可用时保留仓库内的 `donate-qr.js`
 4. **打包树检查**：必需文件齐全；`appname` / `desktop_applaunchname` / `display_name` /
    网关路径等标识未被改动；无软链接、无脚手架占位符、无主机专属路径或口令；
    manifest 的值里不能出现 `;`（fnpack 会把它当行内注释，desc 会被截断）
 5. 调用 `fnpack build`，并检查产物文件真的存在（`fnpack` 失败也返回 0）
-6. 归一包内权限（`cmd/*` 755、其余 644）并重算 manifest 的 `checksum`
+6. 归一包内权限（`cmd/*` 755、其余 644），清除 FPK 和 `app.tgz` 中的构建用户及组信息，
+   然后重算 manifest 的 `checksum`
 7. **成品检查**：版本、`checksum == md5(app.tgz)`、权限、软链接，以及包内 UI 文案
    （`<h1>NiuFan</h1>`、Github 链接与 QQ 群号）都对，才重命名为
    **`<appname>-<version>-<arch>-<system>.fpk`**（如 `niufan-2.2.5-x86-fn.fpk`）放进 `dist/`
 8. 生成**源码包**（`release_checks.py sourcepkg`）：按白名单收集源码 → 写成以 `<appname>/`
    为根的 `niufan-<版本>-source.tar.gz` 与 `.zip` → 回读包内 `manifest.version` 校验
 9. 删掉无版本号的遗留产物与**其它版本**的产物 —— 工作区只留当前版本
-   （《通用开发规范》3.1；历史版本归档在 `/vol1/1000/软件备份/NiuFan/`）
 
 图标可以重新生成（纯 Python，无第三方依赖）：
 

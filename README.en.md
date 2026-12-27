@@ -204,19 +204,19 @@ cd NiuFan
 The build script runs the checks in `tools/release_checks.py` and exits non-zero on the
 first problem: the version is cross-checked in four places (manifest, the daemon's `VERSION`
 constant, the top CHANGELOG entry, the README badge); `__pycache__` / `*.pyc` / stale `.fpk`
-files are cleared; when the external QR source directory exists, the embedded module is
-regenerated, otherwise the committed `donate-qr.js` is kept. The packaging tree is checked
+files are cleared. Set `NIUFAN_QR_DIR` to regenerate the embedded module from the QR images
+in that directory. If the variable is unset or the images are unavailable, the build keeps
+the committed `donate-qr.js`. The packaging tree is checked
 for identifiers that must never move, symlinks, scaffold placeholders and host-specific
 paths. The artifact is checked for existence (`fnpack` exits 0 even when it wrote nothing),
-then its modes are normalised, the manifest `checksum` re-stamped, and the finished package
-inspected (version, checksum, modes, and the UI strings inside it). It lands in `dist/` as
+then the build normalises modes and clears user and group details in both the FPK and
+`app.tgz`. It updates the manifest `checksum` and checks the version, checksum, modes and UI
+strings in the finished package. It lands in `dist/` as
 `<appname>-<version>-<arch>-<system>.fpk`, e.g. `niufan-2.2.5-x86-fn.fpk`.
 
 The same script then builds the source package from a whitelist
 (`niufan-<version>-source.tar.gz` and `.zip`, rooted at `<appname>/`, with the version read
-back out of it), and finally removes every artifact of another version: the workspace only
-ever holds the current release, while the complete archive lives in
-`/vol1/1000/软件备份/NiuFan/`.
+back out of it). It then removes older artifacts from the workspace.
 
 Icons can be regenerated with pure Python (no imaging library needed):
 

@@ -58,7 +58,7 @@ MAX_AGE_DAYS = 7
 
 #: hwmon drivers that mean "this is a GPU fan / disk bay / CPU sensor".
 MODULE_GREP = ("nct|it87|f718|w836|coretemp|k10temp|zenpower|nvidia|amdgpu|"
-               "radeon|nouveau|i915|xe|drivetemp|nvme|smartctl")
+               "radeon|nouveau|i915|xe|drivetemp|nvme|smartctl|mpt3sas|mpt2sas")
 #: Modules whose presence (or absence) explains a missing controller.
 CANDIDATE_MODULES = ("nct6775", "nct6683", "it87", "f71882fg", "w83627ehf",
                      "drivetemp", "coretemp", "k10temp")

@@ -24,13 +24,20 @@ value can hand fan control back to the BIOS or disable it altogether.
 
 from __future__ import annotations
 
+import ctypes
 import glob
 import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import time
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
 
 import hardwareid
 
@@ -1467,13 +1474,327 @@ def _aux_label(chip, kind, label, index):
     return "%s %s" % (chip, name or ("temp%d" % index))
 
 
-def list_aux_sensors():
-    """Motherboard, DIMM and other leftover hwmon temperature inputs.
+# -- Broadcom / LSI Fusion-MPT HBA sensors (mpt3sas / mpt2sas) -------------- #
 
-    Everything no dedicated source already covers, minus the inputs that read
-    absurd values.  Each becomes its own switchable source, so the user picks
-    whatever is actually wired up on their particular board.
+#: SCSI host drivers whose IOC temperature is exposed via MPI2 IO Unit Page 7
+#: rather than hwmon, mapped to their read-only control character device.
+MPT_HBA_DEVICES = {
+    "mpt3sas": "/dev/mpt3ctl",
+    "mpt2sas": "/dev/mpt2ctl",
+}
+
+#: MPI2 configuration request constants (drivers/scsi/mpt3sas/mpi/mpi2_cnfg.h).
+_MPI2_FUNCTION_CONFIG = 0x04
+_MPI2_CONFIG_ACTION_PAGE_HEADER = 0x00
+_MPI2_CONFIG_ACTION_PAGE_READ_CURRENT = 0x01
+_MPI2_CONFIG_PAGETYPE_IO_UNIT = 0x00
+_MPI2_IO_UNIT_PAGE_7 = 0x07
+_MPI2_IOCSTATUS_MASK = 0x7FFF
+
+#: Temperature unit encodings in MPI2_CONFIG_PAGE_IO_UNIT_7.
+_MPI2_TEMP_NOT_PRESENT = 0
+_MPI2_TEMP_FAHRENHEIT = 1
+_MPI2_TEMP_CELSIUS = 2
+
+#: Lower plausibility bound for HBA readings (0 C or sub-ambient values are
+#: unpopulated / disabled sensors rather than a real PCIe card).
+MPT_MIN_PLAUSIBLE_C = 5.0
+
+#: Byte size of MPI2_CONFIG_REQUEST up to (excluding) PageBufferSGE (7 DWORDs).
+_MPI2_CONFIG_REQUEST_BYTES = 28
+_MPI2_CONFIG_REPLY_BYTES = 64
+_SCSI_HOST_GLOB = "/sys/class/scsi_host/host*"
+_SCSI_HOST_INDEX = re.compile(r"host(\d+)$")
+_PCI_PATH_ADDRESS = re.compile(
+    r"/([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f])(?:/|$)"
+)
+
+
+class _MptIoctlHeader(ctypes.Structure):
+    _fields_ = [
+        ("ioc_number", ctypes.c_uint32),
+        ("port_number", ctypes.c_uint32),
+        ("max_data_size", ctypes.c_uint32),
+    ]
+
+
+class _MptIoctlCommand(ctypes.Structure):
+    """Layout of ``struct mpt3_ioctl_command`` (identical for mpt2sas)."""
+
+    _fields_ = [
+        ("hdr", _MptIoctlHeader),
+        ("reply_frame_buf_ptr", ctypes.c_void_p),
+        ("data_in_buf_ptr", ctypes.c_void_p),
+        ("data_out_buf_ptr", ctypes.c_void_p),
+        ("sense_data_ptr", ctypes.c_void_p),
+        ("max_reply_bytes", ctypes.c_uint32),
+        ("data_in_size", ctypes.c_uint32),
+        ("data_out_size", ctypes.c_uint32),
+        ("max_sense_bytes", ctypes.c_uint32),
+        ("data_sge_offset", ctypes.c_uint32),
+        ("mf", ctypes.c_uint8 * 1),
+    ]
+
+
+class _MptConfigCommand(ctypes.Structure):
+    """``struct mpt3_ioctl_command`` extended with the 28-byte Config MF."""
+
+    _fields_ = _MptIoctlCommand._fields_[:-1] + [
+        ("mf", ctypes.c_uint8 * _MPI2_CONFIG_REQUEST_BYTES),
+    ]
+
+
+def _linux_iowr(magic, nr, size):
+    """Compute a Linux ``_IOWR(magic, nr, size)`` ioctl request code."""
+    return (3 << 30) | (size << 16) | (ord(magic) << 8) | nr
+
+
+#: ``MPT3COMMAND`` / ``MPT2COMMAND``: ``_IOWR('L', 20, struct mpt3_ioctl_command)``.
+_MPT_IOCTL_COMMAND = _linux_iowr("L", 20, ctypes.sizeof(_MptIoctlCommand))
+
+
+def _decode_mpt_temp(raw, unit):
+    """Convert an MPI2 IO Unit Page 7 temperature value to Celsius, or None."""
+    if unit == _MPI2_TEMP_CELSIUS:
+        temp_c = float(raw)
+    elif unit == _MPI2_TEMP_FAHRENHEIT:
+        temp_c = round((float(raw) - 32.0) * 5.0 / 9.0, 1)
+    else:
+        return None
+    if MPT_MIN_PLAUSIBLE_C <= temp_c <= AUX_MAX_PLAUSIBLE_C:
+        return temp_c
+    return None
+
+
+def _parse_mpt_io_unit_page7(data):
+    """Extract IOC (or fallback board) temperature from IO Unit Page 7 bytes.
+
+    Returns ``(temp_c, error_reason)``.  ``IOCTemperature`` is a little-endian
+    uint16 at offset 0x10 with its unit byte at 0x12 (0=not present, 1=F,
+    2=C); if the IOC sensor is absent, fall back to ``BoardTemperature`` at
+    0x14 / 0x16.
     """
+    if not data or len(data) < 0x13:
+        return None, "IO Unit Page 7 数据长度不足"
+    ioc_raw, ioc_unit = struct.unpack_from("<HB", data, 0x10)
+    if ioc_unit != _MPI2_TEMP_NOT_PRESENT:
+        if ioc_unit not in (_MPI2_TEMP_FAHRENHEIT, _MPI2_TEMP_CELSIUS):
+            return None, "未知的温度单位编码（%d）" % ioc_unit
+        temp_c = _decode_mpt_temp(ioc_raw, ioc_unit)
+        if temp_c is None:
+            return None, "读数超出合理范围，按无效读数处理"
+        return temp_c, None
+
+    if len(data) >= 0x17:
+        board_raw, board_unit = struct.unpack_from("<HB", data, 0x14)
+        if board_unit != _MPI2_TEMP_NOT_PRESENT:
+            if board_unit not in (_MPI2_TEMP_FAHRENHEIT, _MPI2_TEMP_CELSIUS):
+                return None, "未知的温度单位编码（%d）" % board_unit
+            temp_c = _decode_mpt_temp(board_raw, board_unit)
+            if temp_c is None:
+                return None, "读数超出合理范围，按无效读数处理"
+            return temp_c, None
+
+    return None, "阵列卡未报告温度传感器"
+
+
+def _mpt_config_request(fd, ioc_number, action, page_version=0,
+                        page_length=0, data_buf=None):
+    """Send one read-only MPI2_FUNCTION_CONFIG request via MPT3COMMAND.
+
+    Returns ``(ioc_status, reply_version, reply_length)``.
+    Raises ``OSError`` if the ioctl itself fails.
+    """
+    if fcntl is None:
+        raise OSError("当前平台不支持 ioctl")
+
+    reply_buf = ctypes.create_string_buffer(_MPI2_CONFIG_REPLY_BYTES)
+    cmd = _MptConfigCommand()
+    cmd.hdr.ioc_number = ioc_number
+    cmd.hdr.port_number = 0
+    cmd.reply_frame_buf_ptr = ctypes.addressof(reply_buf)
+    cmd.max_reply_bytes = len(reply_buf)
+    if data_buf is not None:
+        cmd.hdr.max_data_size = len(data_buf)
+        cmd.data_in_buf_ptr = ctypes.addressof(data_buf)
+        cmd.data_in_size = len(data_buf)
+    cmd.data_sge_offset = _MPI2_CONFIG_REQUEST_BYTES // 4
+
+    # MPI2_CONFIG_REQUEST: Action @ 0x00, Function @ 0x03,
+    # Header (PageVersion, PageLength, PageNumber, PageType) @ 0x14..0x17.
+    cmd.mf[0x00] = action
+    cmd.mf[0x03] = _MPI2_FUNCTION_CONFIG
+    cmd.mf[0x14] = page_version & 0xFF
+    cmd.mf[0x15] = page_length & 0xFF
+    cmd.mf[0x16] = _MPI2_IO_UNIT_PAGE_7
+    cmd.mf[0x17] = _MPI2_CONFIG_PAGETYPE_IO_UNIT
+
+    fcntl.ioctl(fd, _MPT_IOCTL_COMMAND, cmd, True)
+
+    reply = reply_buf.raw
+    ioc_status = struct.unpack_from("<H", reply, 0x0E)[0] & _MPI2_IOCSTATUS_MASK
+    reply_version = reply[0x14]
+    reply_length = reply[0x15]
+    return ioc_status, reply_version, reply_length
+
+
+class MptHbaSensor(AuxSensor):
+    """Broadcom / LSI Fusion-MPT HBA temperature via read-only ioctl.
+
+    The Linux ``mpt3sas`` and ``mpt2sas`` drivers do not register a hwmon
+    device, so this sensor queries MPI2 IO Unit Page 7 through ``/dev/mpt3ctl``
+    or ``/dev/mpt2ctl`` opened read-only.  Readings are cached like
+    :class:`NvidiaGpuSensor` so frequent UI polls do not hammer firmware.
+    """
+
+    CACHE_SECONDS = 10.0
+
+    def __init__(self, ident, ctl_device, driver, ioc_number, label,
+                 host=None):
+        AuxSensor.__init__(self, ident, ctl_device, driver, "other", label)
+        self.ctl_device = ctl_device
+        self.driver = driver
+        self.ioc_number = int(ioc_number)
+        self.host = host
+        self._page_header = None  # cached (page_version, page_length_dwords)
+        self._read_at = None
+        self.last_error = None
+
+    def _read_io_unit_page7(self):
+        fd = os.open(self.ctl_device, os.O_RDONLY)
+        try:
+            if self._page_header is None:
+                status, version, length = _mpt_config_request(
+                    fd, self.ioc_number, _MPI2_CONFIG_ACTION_PAGE_HEADER
+                )
+                if status != 0:
+                    self.last_error = "IOCStatus=0x%04x" % status
+                    return None
+                if length < 5:
+                    self.last_error = "IO Unit Page 7 长度异常（%d DWORD）" % length
+                    return None
+                self._page_header = (version, length)
+
+            version, length = self._page_header
+            data_buf = ctypes.create_string_buffer(length * 4)
+            status, _ver, _len = _mpt_config_request(
+                fd, self.ioc_number, _MPI2_CONFIG_ACTION_PAGE_READ_CURRENT,
+                page_version=version, page_length=length, data_buf=data_buf,
+            )
+            if status != 0:
+                self._page_header = None
+                self.last_error = "IOCStatus=0x%04x" % status
+                return None
+            return data_buf.raw
+        except OSError as exc:
+            self._page_header = None
+            self.last_error = "%s 读取失败（%s）" % (
+                self.ctl_device, exc.strerror or exc)
+            return None
+        finally:
+            os.close(fd)
+
+    def temperature(self):
+        now = time.time()
+        if self._read_at is not None and now - self._read_at < self.CACHE_SECONDS:
+            return self.current
+        self._read_at = now
+        self.last_error = None
+
+        try:
+            payload = self._read_io_unit_page7()
+        except OSError as exc:
+            self._page_header = None
+            self.last_error = "%s 无法打开（%s）" % (
+                self.ctl_device, exc.strerror or exc)
+            self.current = None
+            return None
+
+        if payload is None:
+            self.current = None
+            return None
+
+        value, reason = _parse_mpt_io_unit_page7(payload)
+        self.last_error = reason
+        self.current = value
+        return value
+
+
+def _scsi_host_pci_address(host_path):
+    """PCI address (``0000:01:00.0``) behind a scsi_host node, if any."""
+    for candidate in (os.path.join(host_path, "device"), host_path):
+        resolved = os.path.realpath(candidate)
+        matches = _PCI_PATH_ADDRESS.findall(resolved)
+        if matches:
+            return matches[-1]
+    return None
+
+
+def _hba_label(host_path, driver, ioc_number):
+    """Human-readable label for a Broadcom / LSI HBA host."""
+    board = (read_text(os.path.join(host_path, "board_name")) or "").strip()
+    product = (read_text(os.path.join(host_path, "version_product")) or "").strip()
+    name = board or product
+    if not name:
+        name = _pci_label(_scsi_host_pci_address(host_path))
+    if not name:
+        name = "%s#%d" % (driver, ioc_number)
+    return "阵列卡 %s" % name
+
+
+def _discover_hba_sensors(scsi_host_glob=None):
+    """Discover Broadcom / LSI Fusion-MPT HBA hosts from sysfs."""
+    if scsi_host_glob is None:
+        scsi_host_glob = _SCSI_HOST_GLOB
+    hosts = []
+    for host_path in glob.glob(scsi_host_glob):
+        driver = (read_text(os.path.join(host_path, "proc_name")) or "").strip()
+        ctl_device = MPT_HBA_DEVICES.get(driver)
+        if not ctl_device:
+            continue
+        host_name = os.path.basename(host_path)
+        match = _SCSI_HOST_INDEX.search(host_name)
+        host_index = int(match.group(1)) if match else 0
+        ioc_number = read_int(os.path.join(host_path, "unique_id"))
+        if ioc_number is None:
+            ioc_number = 0
+        hosts.append((driver, ioc_number, host_index, host_name, host_path,
+                      ctl_device))
+    hosts.sort()
+
+    sensors = []
+    seen = set()
+    for driver, ioc_number, _idx, host_name, host_path, ctl_device in hosts:
+        ident = "hba:%s%d:temp1" % (driver, ioc_number)
+        if ident in seen:
+            ident = "mpt:%s:ioc" % host_name
+        seen.add(ident)
+        label = _hba_label(host_path, driver, ioc_number)
+        sensors.append(
+            MptHbaSensor(ident, ctl_device, driver, ioc_number, label,
+                         host=host_name)
+        )
+
+    counts = {}
+    for sensor in sensors:
+        counts[sensor.label] = counts.get(sensor.label, 0) + 1
+    for sensor in sensors:
+        if counts[sensor.label] > 1:
+            sensor.label = "%s #%d" % (sensor.label, sensor.ioc_number)
+    return sensors
+
+
+def list_hba_sensors():
+    """Broadcom / LSI HBA sensors that currently return a valid temperature."""
+    sensors = []
+    for sensor in _discover_hba_sensors():
+        if sensor.temperature() is not None:
+            sensors.append(sensor)
+    return sensors
+
+
+def _list_hwmon_aux_entries():
+    """Auxiliary hwmon entries as ``(kind_order, chip, index, sensor)``."""
     found = []
     for path, chip in hwmon_nodes():
         if chip in CLAIMED_DRIVERS:
@@ -1498,19 +1819,35 @@ def list_aux_sensors():
                 AuxSensor("%s:%s" % (instance, base), input_path, chip, kind,
                           _aux_label(chip, kind, label, index)),
             ))
+    return found
+
+
+def list_aux_sensors():
+    """Motherboard, DIMM, HBA and other leftover temperature inputs.
+
+    Everything no dedicated source already covers, minus the inputs that read
+    absurd values.  Each becomes its own switchable source, so the user picks
+    whatever is actually wired up on their particular board.
+    """
+    found = _list_hwmon_aux_entries()
+    for sensor in list_hba_sensors():
+        found.append((
+            AUX_KIND_ORDER.index(sensor.kind), sensor.chip, sensor.ioc_number,
+            sensor,
+        ))
     found.sort(key=lambda entry: entry[:3])
     return [entry[3] for entry in found]
 
 
 def list_temp_inventory():
-    """Every hwmon temperature input, including the ones no source offers.
+    """Every temperature input, including the ones no source offers.
 
     The detection screen shows this: on a board with an unusual sensor layout it
     is the difference between "the app did not find it" and "the app found it
     and deliberately left it out", and the second one is worth being able to
     see.  Each row carries the reason it is unusable, if it is.
     """
-    offered = {sensor.id for sensor in list_aux_sensors()}
+    offered = {entry[3].id for entry in _list_hwmon_aux_entries()}
     rows = []
     for path, chip in hwmon_nodes():
         instance = _chip_instance(path, chip)
@@ -1553,6 +1890,22 @@ def list_temp_inventory():
                 "role": role,
                 "reason": reason,
             })
+    for sensor in _discover_hba_sensors():
+        value = sensor.temperature()
+        if value is not None:
+            role = "aux"
+            reason = None
+        else:
+            role = "skipped"
+            reason = sensor.last_error or "读数为 0 或无法读取"
+        rows.append({
+            "id": sensor.id,
+            "chip": sensor.chip,
+            "label": sensor.label,
+            "temperature": value,
+            "role": role,
+            "reason": reason,
+        })
     rows.sort(key=lambda row: (row["reason"] is not None, row["chip"], row["id"]))
     return rows
 
