@@ -17,6 +17,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import threading
 
 sys.dont_write_bytecode = True
 
@@ -84,8 +85,9 @@ class FakeMptHarness:
         if not (isinstance(path, str) and path.startswith("/dev/mpt")):
             return self._real_open(path, flags, *args, **kwargs)
         self.open_calls.append((path, flags))
-        if flags != os.O_RDONLY:
-            raise AssertionError("expected os.O_RDONLY, got %r" % (flags,))
+        accmode = getattr(os, "O_ACCMODE", 3)
+        if (flags & accmode) != os.O_RDONLY:
+            raise AssertionError("expected read-only open, got %r" % (flags,))
         matched = [cfg for (dev, _ioc), cfg in self.devices.items() if dev == path]
         if not matched:
             raise FileNotFoundError(errno.ENOENT, "No such file or directory", path)
@@ -144,8 +146,8 @@ class FakeMptHarness:
             struct.pack_into("<H", reply, 0x0E, status)
             reply[0x14] = cfg.get("version", 5)
             reply[0x15] = cfg.get("length", 10)
-            reply[0x16] = page_num
-            reply[0x17] = page_type
+            reply[0x16] = cfg.get("reply_page_number", page_num)
+            reply[0x17] = cfg.get("reply_page_type", page_type)
         elif action == fanhardware._MPI2_CONFIG_ACTION_PAGE_READ_CURRENT:
             status = cfg.get("read_status", 0)
             struct.pack_into("<H", reply, 0x0E, status)
@@ -326,6 +328,47 @@ def check_abi_and_parsing(check):
     temp, err = fanhardware._parse_mpt_io_unit_page7(b"\x00" * 10)
     check.case(temp is None and bool(err), "过短的 Page 7 数据返回 None")
 
+    # P3-4: Mismatched PageNumber / PageType header in data payload is rejected
+    bad_page_num = bytearray(build_io_unit_page7(ioc_temp=55, ioc_unit=2))
+    bad_page_num[2] = 8
+    temp, err = fanhardware._parse_mpt_io_unit_page7(bytes(bad_page_num))
+    check.case(temp is None and bool(err),
+               "Page 7 响应页头 PageNumber 不匹配时拒绝解析")
+
+    bad_page_type = bytearray(build_io_unit_page7(ioc_temp=55, ioc_unit=2))
+    bad_page_type[3] = 0x01  # IOC page type instead of IO Unit (0x00)
+    temp, err = fanhardware._parse_mpt_io_unit_page7(bytes(bad_page_type))
+    check.case(temp is None and bool(err),
+               "Page 7 响应页头 PageType 不匹配时拒绝解析")
+
+    # PageType with upper attribute bits (e.g. 0x20) but low nibble 0x00 is valid
+    attr_page_type = bytearray(build_io_unit_page7(ioc_temp=56, ioc_unit=2))
+    attr_page_type[3] = 0x20
+    temp, err = fanhardware._parse_mpt_io_unit_page7(bytes(attr_page_type))
+    check.case(temp == 56.0 and err is None,
+               "Page 7 响应页头含属性高位（0x20）且低 4 位为 IO_UNIT 时正常解析")
+
+    # P3-6: Non-generic Linux ioctl architectures must be rejected cleanly
+    if hasattr(fanhardware, "_mpt_ioctl_supported") and hasattr(fanhardware, "platform"):
+        saved_machine = fanhardware.platform.machine
+        try:
+            fanhardware.platform.machine = lambda: "ppc64le"
+            ppc_ok = not fanhardware._mpt_ioctl_supported()
+            fanhardware.platform.machine = lambda: "mips64"
+            mips_ok = not fanhardware._mpt_ioctl_supported()
+            fanhardware.platform.machine = lambda: "x86_64"
+            x86_ok = fanhardware._mpt_ioctl_supported()
+            fanhardware.platform.machine = lambda: "aarch64"
+            arm_ok = fanhardware._mpt_ioctl_supported()
+        finally:
+            fanhardware.platform.machine = saved_machine
+        check.case(
+            ppc_ok and mips_ok and x86_ok and arm_ok,
+            "非通用 ioctl 编码架构（ppc64le/mips64）被拒绝，x86_64/aarch64 正常允许",
+        )
+    else:
+        check.case(False, "存在 _mpt_ioctl_supported() 架构编码保护")
+
     # Property / randomized invariant checks on IO Unit Page 7 parser
     rng = random.Random(20261230)
     parser_invariants_ok = True
@@ -456,6 +499,19 @@ def check_discovery(check, tmpdir):
         % ([s.id for s in nodid], [s.label for s in nodid]),
     )
 
+    # Cross-group label collision: existing "Example HBA A #0" alongside two "Example HBA A"
+    xgroup_dir = os.path.join(tmpdir, "xgroup")
+    _make_host(xgroup_dir, "host0", "mpt3sas", unique_id=0, board_name="Example HBA A")
+    _make_host(xgroup_dir, "host1", "mpt3sas", unique_id=1, board_name="Example HBA A")
+    _make_host(xgroup_dir, "host2", "mpt3sas", unique_id=2, board_name="Example HBA A #0")
+    xgroup = fanhardware._discover_hba_sensors(
+        os.path.join(xgroup_dir, "scsi_host", "host*")
+    )
+    check.case(
+        len(xgroup) == 3 and len({s.label for s in xgroup}) == 3,
+        "跨组已有 '#0' 后缀型号时消歧不发生撞名（%s）" % [s.label for s in xgroup],
+    )
+
     # Randomized discovery topology invariant: IDs and labels always unique
     rng = random.Random(20261230)
     topo_ok = True
@@ -534,12 +590,13 @@ def check_ioctl_protocol_and_caching(check):
             and harness.ioctl_calls[1]["data_in_size"] == 40,
             "首次查询按序发送 PAGE_HEADER 与 PAGE_READ_CURRENT 并携带正确字段（含 timeout=10）",
         )
+        expected_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
         check.case(
             len(harness.open_calls) == 1
-            and harness.open_calls[0] == ("/dev/mpt3ctl", os.O_RDONLY)
+            and harness.open_calls[0] == ("/dev/mpt3ctl", expected_flags)
             and len(harness.close_calls) == 1
             and not harness._open_fds,
-            "以 O_RDONLY 打开设备且读后立即关闭 fd",
+            "以 O_RDONLY | O_NONBLOCK 打开设备且读后立即关闭 fd",
         )
 
         # Within CACHE_SECONDS (10.0s): must return cached temperature without ioctl
@@ -645,6 +702,107 @@ def check_ioctl_protocol_and_caching(check):
             "ioctl 抛 OSError 时返回 None、清空头缓存且关闭 fd",
         )
         harness.devices[("/dev/mpt3ctl", 0)]["ioctl_error"] = None
+
+        # P3-4: PAGE_HEADER returning PageType with attribute bits (0x20) is echoed back
+        attr_harness = FakeMptHarness({
+            ("/dev/mpt3ctl", 0): {
+                "version": 5,
+                "length": 10,
+                "reply_page_type": 0x20,
+                "payload": build_io_unit_page7(ioc_temp=59, ioc_unit=2),
+            }
+        })
+        fanhardware.os.open = attr_harness.fake_open
+        fanhardware.os.close = attr_harness.fake_close
+        fanhardware.fcntl = FakeFcntl(attr_harness.fake_ioctl)
+        attr_sensor = fanhardware.MptHbaSensor(
+            "hba:mpt3sas0:temp1", "/dev/mpt3ctl", "mpt3sas", 0, "阵列卡 Example HBA A"
+        )
+        t_attr = attr_sensor.temperature()
+        check.case(
+            t_attr == 59.0
+            and len(attr_harness.ioctl_calls) == 2
+            and attr_harness.ioctl_calls[1]["page_type"] == 0x20,
+            "PAGE_READ_CURRENT 原样回填 PAGE_HEADER 返回的 PageType 属性位（0x20）",
+        )
+        fanhardware.os.open = harness.fake_open
+        fanhardware.os.close = harness.fake_close
+        fanhardware.fcntl = FakeFcntl(harness.fake_ioctl)
+
+        # P2-3: Transient EAGAIN/EBUSY keeps last good reading within 60s grace window
+        # without dropping _page_header cache; expires to None after grace window.
+        busy_sensor = fanhardware.MptHbaSensor(
+            "hba:mpt3sas0:temp1", "/dev/mpt3ctl", "mpt3sas", 0, "阵列卡 Example HBA A"
+        )
+        harness.devices[("/dev/mpt3ctl", 0)]["payload"] = build_io_unit_page7(
+            ioc_temp=68, ioc_unit=2
+        )
+        check.case(busy_sensor.temperature() == 68.0, "建立基线有效读数 68.0 C 用于瞬时忙态测试")
+        saved_header = busy_sensor._page_header
+        harness.devices[("/dev/mpt3ctl", 0)]["ioctl_error"] = BlockingIOError(
+            errno.EAGAIN, "Resource temporarily unavailable"
+        )
+        now[0] += 11.0
+        t_busy_1 = busy_sensor.temperature()
+        check.case(
+            t_busy_1 == 68.0 and busy_sensor._page_header == saved_header
+            and bool(busy_sensor.last_error),
+            "瞬时 EAGAIN 在 60 秒宽限期内沿用上次有效读数（68.0 C）且保留页头缓存",
+        )
+        now[0] += 65.0
+        t_busy_expired = busy_sensor.temperature()
+        check.case(
+            t_busy_expired is None and bool(busy_sensor.last_error),
+            "持续 EAGAIN 超过 60 秒宽限期后转为 None 以便触发安全降级",
+        )
+        harness.devices[("/dev/mpt3ctl", 0)]["ioctl_error"] = None
+        now[0] += 11.0
+        check.case(busy_sensor.temperature() == 68.0, "EAGAIN 恢复后立即恢复正常读数")
+
+        # P2-1: Consecutive hard errors trigger exponential backoff (10 -> 20 -> 40 -> ... -> 300s)
+        backoff_sensor = fanhardware.MptHbaSensor(
+            "hba:mpt3sas0:temp1", "/dev/mpt3ctl", "mpt3sas", 0, "阵列卡 Example HBA A"
+        )
+        harness.devices[("/dev/mpt3ctl", 0)]["ioctl_error"] = OSError(errno.ENODATA, "No data available")
+        c0 = len(harness.ioctl_calls)
+        backoff_sensor.temperature()  # fail #1 -> retry after 10s
+        c1 = len(harness.ioctl_calls)
+        now[0] += 11.0
+        backoff_sensor.temperature()  # fail #2 -> retry after 20s
+        c2 = len(harness.ioctl_calls)
+        now[0] += 15.0  # < 20s: must NOT retry yet
+        backoff_sensor.temperature()
+        c3 = len(harness.ioctl_calls)
+        now[0] += 10.0  # total 25s >= 20s: retries -> fail #3 -> retry after 40s
+        backoff_sensor.temperature()
+        c4 = len(harness.ioctl_calls)
+        now[0] += 30.0  # < 40s: must NOT retry yet
+        backoff_sensor.temperature()
+        c5 = len(harness.ioctl_calls)
+        harness.devices[("/dev/mpt3ctl", 0)]["ioctl_error"] = None
+        now[0] += 15.0  # total 45s >= 40s: succeeds and resets backoff to 10s
+        t_rec = backoff_sensor.temperature()
+        c6 = len(harness.ioctl_calls)
+        now[0] += 11.0
+        backoff_sensor.temperature()
+        c7 = len(harness.ioctl_calls)
+        check.case(
+            c1 > c0 and c2 > c1 and c3 == c2 and c4 > c3 and c5 == c4
+            and t_rec == 68.0 and c6 > c5 and c7 > c6,
+            "连续硬错误触发指数退避（10s -> 20s -> 40s），恢复后重置回 10s",
+        )
+
+        # P3-1: Unexpected non-OSError exception is caught inside temperature()
+        boom_sensor = fanhardware.MptHbaSensor(
+            "hba:mpt3sas0:temp1", "/dev/mpt3ctl", "mpt3sas", 0, "阵列卡 Example HBA A"
+        )
+        boom_sensor._read_io_unit_page7 = lambda: (_ for _ in ()).throw(ValueError("boom"))
+        try:
+            t_boom = boom_sensor.temperature()
+            caught_boom = (t_boom is None and "boom" in (boom_sensor.last_error or ""))
+        except Exception:
+            caught_boom = False
+        check.case(caught_boom, "非 OSError 异常在 temperature() 内被兜底捕获不逃逸")
 
         # PermissionError / FileNotFoundError on open
         now[0] += 11.0
@@ -767,7 +925,31 @@ def check_integration(check, tmpdir):
         os.makedirs(etc_dir, exist_ok=True)
         cfg_path = os.path.join(etc_dir, "config.json")
         ctrl = fancontrold.Controller(cfg_path, lambda _m: None)
-        ctrl.refresh_hardware()
+
+        # P1-2: refresh_hardware() must NOT hold ctrl.lock while probing HBA sensors.
+        # ctrl.lock is an RLock, so test contention from a separate thread.
+        lock_free_during_probe = [False]
+        real_list_aux = fanhardware.list_aux_sensors
+
+        def probe_checking_lock():
+            def try_lock():
+                if ctrl.lock.acquire(blocking=False):
+                    lock_free_during_probe[0] = True
+                    ctrl.lock.release()
+            t = threading.Thread(target=try_lock)
+            t.start()
+            t.join(timeout=2.0)
+            return real_list_aux()
+
+        fanhardware.list_aux_sensors = probe_checking_lock
+        try:
+            ctrl.refresh_hardware()
+        finally:
+            fanhardware.list_aux_sensors = real_list_aux
+        check.case(
+            lock_free_during_probe[0],
+            "Controller.refresh_hardware() 探测传感器时不持有 Controller.lock",
+        )
         ctrl.load_config()
 
         hba_key = fanconfig.AUX_PREFIX + "hba:mpt3sas0:temp1"
@@ -829,10 +1011,40 @@ def check_integration(check, tmpdir):
             "status.source_list 暴露阵列卡温度源供前端「其它温度源」直接渲染",
         )
 
-        hw = ctrl.hardware_info()
+        # P2-2: tick() must re-check paused after _read_sources() so probe does not race PWM writes
+        wrote_pwm = [False]
+        orig_apply = ctrl._apply_duty
+        orig_read_sources = ctrl._read_sources
+
+        def read_sources_then_pause(*args, **kwargs):
+            orig_read_sources(*args, **kwargs)
+            ctrl.paused.set()
+
+        def spy_apply(*args, **kwargs):
+            wrote_pwm[0] = True
+            return orig_apply(*args, **kwargs)
+
+        ctrl._read_sources = read_sources_then_pause
+        ctrl._apply_duty = spy_apply
+        try:
+            ctrl.tick()
+        finally:
+            ctrl.paused.clear()
+            ctrl._read_sources = orig_read_sources
+            ctrl._apply_duty = orig_apply
         check.case(
-            any(row["id"] == "hba:mpt3sas0:temp1" for row in hw["temp_inventory"]),
-            "hardware_info.temp_inventory 包含阵列卡条目",
+            not wrote_pwm[0],
+            "tick() 在 _read_sources() 期间收到 paused 信号后不会继续写入 PWM",
+        )
+
+        # P2-1: hardware_info() reuses cached HBA sensor in list_temp_inventory() (0 extra ioctl for online HBA)
+        calls_before_hw = len(harness.ioctl_calls)
+        hw = ctrl.hardware_info()
+        calls_after_hw = len(harness.ioctl_calls)
+        check.case(
+            any(row["id"] == "hba:mpt3sas0:temp1" for row in hw["temp_inventory"])
+            and calls_after_hw == calls_before_hw,
+            "hardware_info.temp_inventory 包含阵列卡条目且复用在线传感器缓存（0 次额外 ioctl）",
         )
 
         report_text, _errors = fandiag.build_report({

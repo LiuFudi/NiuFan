@@ -25,13 +25,16 @@ value can hand fan control back to the BIOS or disable it altogether.
 from __future__ import annotations
 
 import ctypes
+import errno
 import glob
 import json
 import os
+import platform
 import re
 import shutil
 import struct
 import subprocess
+import threading
 import time
 
 try:
@@ -1510,6 +1513,16 @@ _SCSI_HOST_INDEX = re.compile(r"host(\d+)$")
 _PCI_PATH_ADDRESS = re.compile(
     r"/([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f])(?:/|$)"
 )
+#: Architectures whose Linux ioctl encoding differs from asm-generic/ioctl.h
+#: (different _IOC_SIZEBITS / _IOC_DIRSHIFT / _IOC_READ|_IOC_WRITE bits).
+_NON_GENERIC_IOCTL_ARCH_PREFIXES = ("ppc", "powerpc", "mips", "sparc", "alpha")
+#: Errnos indicating a transient busy/recovery state rather than a hard fault.
+_MPT_TRANSIENT_ERRNOS = frozenset({
+    errno.EAGAIN,
+    getattr(errno, "EWOULDBLOCK", errno.EAGAIN),
+    errno.EBUSY,
+    errno.EINTR,
+})
 
 
 class _MptIoctlHeader(ctypes.Structure):
@@ -1556,6 +1569,14 @@ def _linux_iowr(magic, nr, size):
 _MPT_IOCTL_COMMAND = _linux_iowr("L", 20, ctypes.sizeof(_MptIoctlCommand))
 
 
+def _mpt_ioctl_supported():
+    """Return True if this platform uses Linux generic ``_IOWR`` bit layout."""
+    if fcntl is None:
+        return False
+    arch = (platform.machine() or "").lower()
+    return not arch.startswith(_NON_GENERIC_IOCTL_ARCH_PREFIXES)
+
+
 def _decode_mpt_temp(raw, unit):
     """Convert an MPI2 IO Unit Page 7 temperature value to Celsius, or None."""
     if unit == _MPI2_TEMP_CELSIUS:
@@ -1592,6 +1613,9 @@ def _parse_mpt_io_unit_page7(data):
     """
     if not data or len(data) < 0x13:
         return None, "IO Unit Page 7 数据长度不足"
+    if (data[2] != _MPI2_IO_UNIT_PAGE_7
+            or (data[3] & 0x0F) != _MPI2_CONFIG_PAGETYPE_IO_UNIT):
+        return None, "IO Unit Page 7 响应页头不匹配"
     temp_c, ioc_error = _parse_mpt_temp_field(data, 0x10)
     if temp_c is not None:
         return temp_c, None
@@ -1606,14 +1630,16 @@ def _parse_mpt_io_unit_page7(data):
 
 
 def _mpt_config_request(fd, ioc_number, action, page_version=0,
-                        page_length=0, data_buf=None):
+                        page_length=0,
+                        page_type=_MPI2_CONFIG_PAGETYPE_IO_UNIT,
+                        data_buf=None):
     """Send one read-only MPI2_FUNCTION_CONFIG request via MPT3COMMAND.
 
-    Returns ``(ioc_status, reply_version, reply_length)``.
+    Returns ``(ioc_status, reply_version, reply_length, reply_page_type)``.
     Raises ``OSError`` if the ioctl itself fails.
     """
-    if fcntl is None:
-        raise OSError("当前平台不支持 ioctl")
+    if not _mpt_ioctl_supported():
+        raise OSError("当前平台不支持通用 Linux ioctl 编码")
 
     reply_buf = ctypes.create_string_buffer(_MPI2_CONFIG_REPLY_BYTES)
     cmd = _MptConfigCommand()
@@ -1635,7 +1661,7 @@ def _mpt_config_request(fd, ioc_number, action, page_version=0,
     cmd.mf[0x14] = page_version & 0xFF
     cmd.mf[0x15] = page_length & 0xFF
     cmd.mf[0x16] = _MPI2_IO_UNIT_PAGE_7
-    cmd.mf[0x17] = _MPI2_CONFIG_PAGETYPE_IO_UNIT
+    cmd.mf[0x17] = page_type & 0xFF
 
     fcntl.ioctl(fd, _MPT_IOCTL_COMMAND, cmd, True)
 
@@ -1643,7 +1669,8 @@ def _mpt_config_request(fd, ioc_number, action, page_version=0,
     ioc_status = struct.unpack_from("<H", reply, 0x0E)[0] & _MPI2_IOCSTATUS_MASK
     reply_version = reply[0x14]
     reply_length = reply[0x15]
-    return ioc_status, reply_version, reply_length
+    reply_page_type = reply[0x17]
+    return ioc_status, reply_version, reply_length, reply_page_type
 
 
 class MptHbaSensor(AuxSensor):
@@ -1651,11 +1678,14 @@ class MptHbaSensor(AuxSensor):
 
     The Linux ``mpt3sas`` and ``mpt2sas`` drivers do not register a hwmon
     device, so this sensor queries MPI2 IO Unit Page 7 through ``/dev/mpt3ctl``
-    or ``/dev/mpt2ctl`` opened read-only.  Readings are cached like
-    :class:`NvidiaGpuSensor` so frequent UI polls do not hammer firmware.
+    or ``/dev/mpt2ctl`` opened read-only and non-blocking.  Readings are cached
+    like :class:`NvidiaGpuSensor`, with exponential backoff on hard faults and
+    a short grace period on transient ``EAGAIN``/``EBUSY`` contention.
     """
 
     CACHE_SECONDS = 10.0
+    MAX_BACKOFF_SECONDS = 300.0
+    STALE_GRACE_SECONDS = 60.0
 
     def __init__(self, ident, ctl_device, driver, ioc_number, label,
                  host=None):
@@ -1664,71 +1694,126 @@ class MptHbaSensor(AuxSensor):
         self.driver = driver
         self.ioc_number = int(ioc_number)
         self.host = host
-        self._page_header = None  # cached (page_version, page_length_dwords)
+        self._lock = threading.Lock()
+        self._page_header = None  # cached (page_version, page_length, page_type)
         self._read_at = None
+        self._retry_after = self.CACHE_SECONDS
+        self._fail_count = 0
+        self._last_good = None
+        self._last_good_at = None
         self.last_error = None
 
     def _read_io_unit_page7(self):
-        fd = os.open(self.ctl_device, os.O_RDONLY)
+        """Return ``(payload_bytes, is_transient_busy)``."""
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(self.ctl_device, flags)
         try:
             if self._page_header is None:
-                status, version, length = _mpt_config_request(
+                status, version, length, page_type = _mpt_config_request(
                     fd, self.ioc_number, _MPI2_CONFIG_ACTION_PAGE_HEADER
                 )
                 if status != 0:
                     self.last_error = "IOCStatus=0x%04x" % status
-                    return None
+                    return None, False
                 if length < 5:
                     self.last_error = "IO Unit Page 7 长度异常（%d DWORD）" % length
-                    return None
-                self._page_header = (version, length)
+                    return None, False
+                if (page_type & 0x0F) != _MPI2_CONFIG_PAGETYPE_IO_UNIT:
+                    self.last_error = "IO Unit Page 7 页类型不匹配（0x%02x）" % page_type
+                    return None, False
+                self._page_header = (version, length, page_type)
 
-            version, length = self._page_header
+            version, length, page_type = self._page_header
             data_buf = ctypes.create_string_buffer(length * 4)
-            status, _ver, _len = _mpt_config_request(
+            status, _ver, _len, _ptype = _mpt_config_request(
                 fd, self.ioc_number, _MPI2_CONFIG_ACTION_PAGE_READ_CURRENT,
-                page_version=version, page_length=length, data_buf=data_buf,
+                page_version=version, page_length=length, page_type=page_type,
+                data_buf=data_buf,
             )
             if status != 0:
                 self._page_header = None
                 self.last_error = "IOCStatus=0x%04x" % status
-                return None
-            return data_buf.raw
+                return None, False
+            return data_buf.raw, False
         except OSError as exc:
-            self._page_header = None
+            transient = exc.errno in _MPT_TRANSIENT_ERRNOS
+            if not transient:
+                self._page_header = None
             self.last_error = "%s 读取失败（%s）" % (
                 self.ctl_device, exc.strerror or exc)
-            return None
+            return None, transient
         finally:
             os.close(fd)
 
+    def _apply_hard_failure(self, done_at):
+        self._fail_count += 1
+        self._retry_after = min(
+            self.MAX_BACKOFF_SECONDS,
+            self.CACHE_SECONDS * (2 ** min(self._fail_count - 1, 5)),
+        )
+        self.current = None
+        self._read_at = done_at
+        return None
+
+    def _apply_transient_busy(self, done_at):
+        self._retry_after = self.CACHE_SECONDS
+        if (self._last_good is not None and self._last_good_at is not None
+                and 0.0 <= done_at - self._last_good_at <= self.STALE_GRACE_SECONDS):
+            self.current = self._last_good
+        else:
+            self.current = None
+        self._read_at = done_at
+        return self.current
+
     def temperature(self):
-        now = time.monotonic()
-        if (self._read_at is not None
-                and 0.0 <= now - self._read_at < self.CACHE_SECONDS):
-            return self.current
-        self.last_error = None
+        with self._lock:
+            now = time.monotonic()
+            if (self._read_at is not None
+                    and 0.0 <= now - self._read_at < self._retry_after):
+                return self.current
+            self.last_error = None
 
-        try:
-            payload = self._read_io_unit_page7()
-        except OSError as exc:
-            self._page_header = None
-            self.last_error = "%s 无法打开（%s）" % (
-                self.ctl_device, exc.strerror or exc)
-            self.current = None
-            self._read_at = time.monotonic()
-            return None
+            try:
+                payload, transient = self._read_io_unit_page7()
+            except OSError as exc:
+                done_at = time.monotonic()
+                transient = exc.errno in _MPT_TRANSIENT_ERRNOS
+                if not transient:
+                    self._page_header = None
+                self.last_error = "%s 无法打开（%s）" % (
+                    self.ctl_device, exc.strerror or exc)
+                if transient:
+                    return self._apply_transient_busy(done_at)
+                return self._apply_hard_failure(done_at)
+            except Exception as exc:
+                self._page_header = None
+                self.last_error = "%s 读取异常（%s）" % (self.ctl_device, exc)
+                return self._apply_hard_failure(time.monotonic())
 
-        if payload is None:
-            self.current = None
-            self._read_at = time.monotonic()
-            return None
+            done_at = time.monotonic()
+            if payload is None:
+                if transient:
+                    return self._apply_transient_busy(done_at)
+                return self._apply_hard_failure(done_at)
 
-        value, reason = _parse_mpt_io_unit_page7(payload)
-        self.last_error = reason
-        self.current = value
-        self._read_at = time.monotonic()
-        return value
+            try:
+                value, reason = _parse_mpt_io_unit_page7(payload)
+            except Exception as exc:
+                self.last_error = "IO Unit Page 7 解析异常（%s）" % exc
+                return self._apply_hard_failure(done_at)
+
+            if value is None:
+                self.last_error = reason
+                return self._apply_hard_failure(done_at)
+
+            self._fail_count = 0
+            self._retry_after = self.CACHE_SECONDS
+            self._last_good = value
+            self._last_good_at = done_at
+            self.last_error = None
+            self.current = value
+            self._read_at = done_at
+            return value
 
 
 def _scsi_host_pci_address(host_path):
@@ -1789,15 +1874,17 @@ def _discover_hba_sensors(scsi_host_glob=None):
     counts = {}
     for sensor in sensors:
         counts[sensor.label] = counts.get(sensor.label, 0) + 1
-    dup_labels = {label for label, count in counts.items() if count > 1}
+    dup_labels = sorted(label for label, count in counts.items() if count > 1)
     for label in dup_labels:
         group = [sensor for sensor in sensors if sensor.label == label]
+        other_labels = {s.label for s in sensors if s not in group}
         ioc_candidates = [
             sensor.label if sensor.label.endswith("#%d" % sensor.ioc_number)
             else "%s #%d" % (sensor.label, sensor.ioc_number)
             for sensor in group
         ]
-        if len(set(ioc_candidates)) == len(group):
+        if (len(set(ioc_candidates)) == len(group)
+                and not (set(ioc_candidates) & other_labels)):
             for sensor, new_label in zip(group, ioc_candidates):
                 sensor.label = new_label
             continue
@@ -1805,7 +1892,8 @@ def _discover_hba_sensors(scsi_host_glob=None):
             "%s (%s#%d)" % (sensor.label, sensor.driver, sensor.ioc_number)
             for sensor in group
         ]
-        if len(set(driver_candidates)) == len(group):
+        if (len(set(driver_candidates)) == len(group)
+                and not (set(driver_candidates) & other_labels)):
             for sensor, new_label in zip(group, driver_candidates):
                 sensor.label = new_label
             continue
@@ -1869,7 +1957,7 @@ def list_aux_sensors():
     return [entry[3] for entry in found]
 
 
-def list_temp_inventory():
+def list_temp_inventory(aux_sensors=None):
     """Every temperature input, including the ones no source offers.
 
     The detection screen shows this: on a board with an unusual sensor layout it
@@ -1878,6 +1966,10 @@ def list_temp_inventory():
     see.  Each row carries the reason it is unusable, if it is.
     """
     offered = {entry[3].id for entry in _list_hwmon_aux_entries()}
+    cached_hba = {
+        sensor.id: sensor for sensor in (aux_sensors or ())
+        if isinstance(sensor, MptHbaSensor)
+    }
     rows = []
     for path, chip in hwmon_nodes():
         instance = _chip_instance(path, chip)
@@ -1921,13 +2013,15 @@ def list_temp_inventory():
                 "reason": reason,
             })
     for sensor in _discover_hba_sensors():
-        value = sensor.temperature()
+        active = cached_hba.get(sensor.id)
+        reader = active if active is not None else sensor
+        value = reader.temperature()
         if value is not None:
             role = "aux"
             reason = None
         else:
             role = "skipped"
-            reason = sensor.last_error or "读数为 0 或无法读取"
+            reason = reader.last_error or "读数为 0 或无法读取"
         rows.append({
             "id": sensor.id,
             "chip": sensor.chip,

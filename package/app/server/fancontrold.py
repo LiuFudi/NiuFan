@@ -189,6 +189,11 @@ class Controller:
         if loaded:
             self.log("loaded kernel module(s): %s" % ", ".join(loaded))
         path, chip, profile = fanhardware.find_controller(preference)
+        # Probe slow / ioctl-backed sensors outside self.lock so UI status
+        # polls and the control loop are never blocked while scanning hardware.
+        disks = fanhardware.list_disk_sensors()
+        gpus = fanhardware.list_gpu_sensors()
+        aux = fanhardware.list_aux_sensors()
         with self.lock:
             self.chip = chip
             self.profile = profile
@@ -222,9 +227,9 @@ class Controller:
             else:
                 self.driver_mode = "unknown"
                 self.driver_mode_label = "未识别"
-            self.disks = fanhardware.list_disk_sensors()
-            self.gpus = fanhardware.list_gpu_sensors()
-            self.aux = fanhardware.list_aux_sensors()
+            self.disks = disks
+            self.gpus = gpus
+            self.aux = aux
         if self.aux:
             self.log("extra temperature sensor(s): %s"
                      % ", ".join(sensor.label for sensor in self.aux))
@@ -659,6 +664,8 @@ class Controller:
         if config is None:
             return
         self._read_sources()
+        if self.paused.is_set():
+            return  # a probe took ownership while sensors were being read
 
         for fan in config["fans"]:
             channel = channels.get(fan["channel"])
@@ -1031,7 +1038,8 @@ class Controller:
                 channels.append(entry)
             disks = [d.as_dict() for d in self.disks]
             gpus = [g.as_dict() for g in self.gpus]
-            aux = [s.as_dict() for s in self.aux]
+            aux_sensors = list(self.aux)
+            aux = [s.as_dict() for s in aux_sensors]
             chip = self.chip
         return {
             "chip": chip,
@@ -1052,7 +1060,7 @@ class Controller:
             "hardware_inventory": fanhardware.hardware_inventory(),
             # Everything the machine exposes, including inputs no source offers,
             # so the detection screen can account for all of them.
-            "temp_inventory": fanhardware.list_temp_inventory(),
+            "temp_inventory": fanhardware.list_temp_inventory(aux_sensors),
             "profiles": [p.as_dict() for p in fanhardware.PROFILES],
             "unsupported": fanhardware.detect_other_controllers(),
         }
