@@ -27,7 +27,9 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hmac
 import http.server
+import ipaddress
 import json
 import os
 import signal
@@ -487,10 +489,17 @@ class Controller:
 
         # Extra sensors are likewise read whether or not they are switched on.
         for sensor in aux:
-            self.sources[fanconfig.AUX_PREFIX + sensor.id] = {
+            entry = {
                 "temperature": sensor.temperature(),
                 "detail": sensor.label or sensor.id,
             }
+            if isinstance(sensor, fanhardware.MptHbaSensor):
+                if sensor.disabled_reason:
+                    entry["disabled_reason"] = sensor.disabled_reason
+                    entry["last_error"] = sensor.disabled_reason
+                elif sensor.last_error:
+                    entry["last_error"] = sensor.last_error
+            self.sources[fanconfig.AUX_PREFIX + sensor.id] = entry
 
         if not wanted.get("hdd"):
             # Disks are different: reading them can spin a sleeping drive up,
@@ -539,17 +548,38 @@ class Controller:
             state[key] = info
         return state
 
-    def _effective_temperature(self, keys):
+    def _evaluate_sources(self, keys):
+        """Return ``(max_temp, missing_enabled_keys)`` for ``keys``.
+
+        Any *enabled* source bound to a fan that currently reads ``None``
+        (including tripped or disappeared sensors) is reported in
+        ``missing_enabled_keys`` so curve control degrades safely instead of
+        silently following only the remaining cooler sources.
+        """
+        with self.lock:
+            config = self.config or fanconfig.DEFAULT_CONFIG
+        wanted = config["sources"]
+        gpu_switches = wanted.get("gpus") or {}
         state = self._source_state()
         best = None
+        missing = []
         for key in keys:
-            info = state.get(key) or {}
+            info = state.get(key)
+            if info is None:
+                if self._source_enabled(key, wanted, gpu_switches):
+                    missing.append(key)
+                continue
             if not info.get("enabled", True):
                 continue  # switched off: readable, but not a control input
             value = info.get("temperature")
             if value is None:
+                missing.append(key)
                 continue
             best = value if best is None else max(best, value)
+        return best, missing
+
+    def _effective_temperature(self, keys):
+        best, _missing = self._evaluate_sources(keys)
         return best
 
     # -- control ----------------------------------------------------------- #
@@ -682,7 +712,7 @@ class Controller:
             # Show the bound source even in manual / automatic mode: the fan
             # is not steered by it then, but the reading is still useful on the
             # card (and its absence looked like a broken sensor).
-            temperature = self._effective_temperature(fan["source"])
+            temperature, missing_sources = self._evaluate_sources(fan["source"])
             state["temperature"] = temperature
             try:
                 if not config["enabled"] or fan["mode"] == "auto":
@@ -716,10 +746,16 @@ class Controller:
                                 # would ratchet up on every transient spike and never
                                 # come back down.
                                 duty = held_duty
-                            else:
+                            elif not missing_sources:
                                 self.hold[fan["channel"]] = (temperature, duty)
-                        else:
+                        elif not missing_sources:
                             self.hold[fan["channel"]] = (temperature, duty)
+                        if missing_sources:
+                            # At least one enabled bound source degraded or
+                            # tripped: apply at least fail_safe_duty instead of
+                            # silently dropping to cooler remaining sources.
+                            state["degraded"] = True
+                            duty = max(duty, config["fail_safe_duty"])
                     self._apply_duty(channel, duty)
                     state["duty"] = duty
                     # Report what actually reaches the register (hysteresis or
@@ -1216,6 +1252,21 @@ else:  # pragma: no cover - only on a Python without AF_UNIX (e.g. Windows)
     UnixHTTPServer = None
 
 
+def _is_loopback_host(host):
+    """Return True only for explicit loopback addresses (127.0.0.0/8, ::1, localhost)."""
+    if not host:
+        return False
+    text = str(host).strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    if text.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(text).is_loopback
+    except ValueError:
+        return False
+
+
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -1224,6 +1275,7 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 class Handler(http.server.BaseHTTPRequestHandler):
     server_version = "%s/%s" % (APP_NAME, VERSION)
     protocol_version = "HTTP/1.1"
+    timeout = 15
 
     # -- plumbing ---------------------------------------------------------- #
 
@@ -1284,15 +1336,38 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "isadmin": self.headers.get("X-Trim-Isadmin"),
         }
 
+    def _has_valid_auth_token(self):
+        expected = getattr(self.server, "auth_token", None)
+        if not expected:
+            return False
+        auth = self.headers.get("Authorization") or ""
+        token = None
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip()
+        if not token:
+            token = (self.headers.get("X-NiuFan-Token") or "").strip()
+        if not token:
+            return False
+        return hmac.compare_digest(token, expected)
+
     def authorise(self):
         """Return None when the request may proceed, else a rejection reason."""
         identity = self.gateway_identity()
 
         if identity["userid"] is None:
-            # Reached the socket directly instead of through the gateway.  The
-            # socket is root-only (0600) so the peer is already trusted; this
-            # also keeps local TCP debugging usable.
-            return None
+            if UnixHTTPServer is not None and isinstance(self.server,
+                                                         UnixHTTPServer):
+                # Reached the root-only Unix socket (0600) directly.
+                return None
+            if getattr(self.server, "auth_token", None):
+                if self._has_valid_auth_token():
+                    return None
+                return "需要认证令牌"
+            bind_host = getattr(self.server, "bind_host", None)
+            if (_is_loopback_host(bind_host)
+                    or getattr(self.server, "allow_remote_debug", False)):
+                return None
+            return "需要登录"
 
         self.server.controller.record_identity(identity)
         if not self.server.require_admin:
@@ -1306,15 +1381,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         Same gateway policy as every other API call, minus the local shortcut:
         a request that arrives over TCP without a gateway identity is refused
-        instead of trusted.  Over the Unix socket there is nothing to check --
-        the socket is ``0600`` and owned by the account the daemon runs as, so
-        the peer is already root -- but when the gateway *does* forward an
-        identity, the administrator check applies exactly as it does elsewhere.
+        instead of trusted (unless a configured auth token matches).
         """
         identity = self.gateway_identity()
         if identity["userid"] is None:
             if UnixHTTPServer is not None and isinstance(self.server,
                                                          UnixHTTPServer):
+                return None
+            if self._has_valid_auth_token():
                 return None
             return "需要登录"
         self.server.controller.record_identity(identity)
@@ -1551,6 +1625,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 controller.refresh_hardware()
                 controller.load_config()
                 self._json({"ok": True, "hardware": controller.hardware_info()})
+            elif action == "reset-hba":
+                sensor_id = (payload or {}).get("id") or None
+                reset_count = fanhardware.reset_hba_circuit_breaker(sensor_id)
+                self._json({"ok": True, "reset": reset_count,
+                            "hardware": controller.hardware_info()})
             elif action == "driver-mode":
                 mode = str((payload or {}).get("mode") or "")
                 if mode not in ("fnos", "software"):
@@ -1666,6 +1745,24 @@ def cmd_run(args, log, paths):
     if not os.path.isdir(ui_dir):
         log("warning: UI directory %s is missing" % ui_dir)
 
+    auth_token = (
+        getattr(args, "auth_token", None)
+        or os.environ.get("NIUFAN_AUTH_TOKEN")
+        or ""
+    ).strip() or None
+    allow_remote_debug = bool(getattr(args, "allow_remote_debug", False))
+    if args.host:
+        if (not _is_loopback_host(args.host)
+                and not auth_token and not allow_remote_debug):
+            log("ERROR: refusing to bind non-loopback --host %s without "
+                "--auth-token (or NIUFAN_AUTH_TOKEN) or explicit "
+                "--allow-remote-debug" % args.host)
+            return 2
+        if (not _is_loopback_host(args.host)
+                and allow_remote_debug and not auth_token):
+            log("WARNING: --host %s bound with --allow-remote-debug and no "
+                "auth token" % args.host)
+
     diagnostics = fandiag.DiagnosticStore(
         paths["diagnostics"], APP_NAME, VERSION, log, paths=paths)
 
@@ -1705,6 +1802,9 @@ def cmd_run(args, log, paths):
     server.gateway_prefix = gateway_prefix
     server.base_path = base_path
     server.require_admin = getattr(args, "require_admin", True)
+    server.bind_host = args.host
+    server.auth_token = auth_token
+    server.allow_remote_debug = allow_remote_debug
     server.timeout = 1
 
     stopping = threading.Event()
@@ -1768,6 +1868,23 @@ def build_parser():
             ),
             ("--host", {"help": "serve on TCP instead of a Unix socket (testing)"}),
             ("--port", {"type": int, "default": 8099}),
+            (
+                "--auth-token",
+                {
+                    "default": None,
+                    "help": "bearer/X-NiuFan-Token required for TCP requests "
+                            "without gateway identity (or $NIUFAN_AUTH_TOKEN)",
+                },
+            ),
+            (
+                "--allow-remote-debug",
+                {
+                    "action": "store_true",
+                    "default": False,
+                    "help": "allow non-loopback --host without --auth-token "
+                            "(unsafe, debug only)",
+                },
+            ),
             (
                 "--require-admin",
                 {

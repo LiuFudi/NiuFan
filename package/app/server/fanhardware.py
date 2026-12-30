@@ -1523,6 +1523,46 @@ _MPT_TRANSIENT_ERRNOS = frozenset({
     errno.EBUSY,
     errno.EINTR,
 })
+#: Errnos where mpt3sas_ctl.c indicates a command timeout (triggers kernel
+#: FORCE_BIG_HAMMER hard reset) or ABI/pointer fault.  These trip a permanent
+#: circuit breaker so UI/control polling can never repeatedly reset an HBA.
+_MPT_FATAL_ERRNOS = frozenset({
+    errno.ENODATA,
+    errno.EFAULT,
+})
+
+#: Process-wide singleton registry for Fusion-MPT HBA sensors and tripped IOCs.
+_MPT_REGISTRY_LOCK = threading.Lock()
+_MPT_SENSOR_REGISTRY = {}
+_MPT_IOC_DISABLED = {}
+
+
+def reset_hba_circuit_breaker(sensor_id=None):
+    """Manually clear tripped MPT HBA circuit breaker state.
+
+    When ``sensor_id`` is given, only that sensor (and its IOC key) is reset;
+    otherwise all registered HBA sensors are re-armed for probing.
+    """
+    with _MPT_REGISTRY_LOCK:
+        sensors = list(_MPT_SENSOR_REGISTRY.values())
+    count = 0
+    for sensor in sensors:
+        if sensor_id is not None and sensor.id != sensor_id:
+            continue
+        if sensor.reset_circuit_breaker():
+            count += 1
+    if sensor_id is None:
+        with _MPT_REGISTRY_LOCK:
+            _MPT_IOC_DISABLED.clear()
+    return count
+
+
+def _reset_hba_registry(clear=False):
+    """Internal helper to clear circuit-breaker/registry state in tests."""
+    with _MPT_REGISTRY_LOCK:
+        _MPT_IOC_DISABLED.clear()
+        if clear:
+            _MPT_SENSOR_REGISTRY.clear()
 
 
 class _MptIoctlHeader(ctypes.Structure):
@@ -1678,9 +1718,20 @@ class MptHbaSensor(AuxSensor):
 
     The Linux ``mpt3sas`` and ``mpt2sas`` drivers do not register a hwmon
     device, so this sensor queries MPI2 IO Unit Page 7 through ``/dev/mpt3ctl``
-    or ``/dev/mpt2ctl`` opened read-only and non-blocking.  Readings are cached
-    like :class:`NvidiaGpuSensor`, with exponential backoff on hard faults and
-    a short grace period on transient ``EAGAIN``/``EBUSY`` contention.
+    or ``/dev/mpt2ctl`` opened read-only and non-blocking.
+
+    To avoid blocking ``Controller.tick()`` or HTTP handlers behind kernel
+    ``pci_access_mutex`` waits, :meth:`temperature` is strictly non-blocking:
+    it returns the cached reading and dispatches at most one bounded background
+    worker thread per HBA when a refresh is due.
+
+    - ``errno.ENODATA`` / ``errno.EFAULT`` (command timeout triggering a kernel
+      ``FORCE_BIG_HAMMER`` hard reset, or ABI fault) permanently trips a
+      circuit breaker recorded per ``(ctl_device, ioc_number)`` until daemon
+      restart or :meth:`reset_circuit_breaker`.
+    - Transient ``EAGAIN``/``EWOULDBLOCK``/``EBUSY``/``EINTR`` keep the last
+      good reading within ``STALE_GRACE_SECONDS`` and use bounded exponential
+      backoff on ``time.monotonic()``.
     """
 
     CACHE_SECONDS = 10.0
@@ -1694,6 +1745,8 @@ class MptHbaSensor(AuxSensor):
         self.driver = driver
         self.ioc_number = int(ioc_number)
         self.host = host
+        self._ioc_key = (self.ctl_device, self.ioc_number)
+        # Protects only fast in-memory state; never held across open/ioctl/close.
         self._lock = threading.Lock()
         self._page_header = None  # cached (page_version, page_length, page_type)
         self._read_at = None
@@ -1702,28 +1755,107 @@ class MptHbaSensor(AuxSensor):
         self._last_good = None
         self._last_good_at = None
         self.last_error = None
+        self.disabled_reason = None
+        self._refresh_in_flight = False
+        self._refresh_done = threading.Event()
+        self._refresh_done.set()
+        self._worker = None
+        self._gen = 0
 
-    def _read_io_unit_page7(self):
-        """Return ``(payload_bytes, is_transient_busy)``."""
+    def _is_disabled_locked(self):
+        if self.disabled_reason:
+            self.current = None
+            self.last_error = self.disabled_reason
+            return True
+        with _MPT_REGISTRY_LOCK:
+            global_reason = _MPT_IOC_DISABLED.get(self._ioc_key)
+        if global_reason:
+            self.disabled_reason = global_reason
+            self.last_error = global_reason
+            self.current = None
+            return True
+        return False
+
+    def _trip_circuit_breaker_locked(self, reason, done_at):
+        self._page_header = None
+        self.current = None
+        self.disabled_reason = reason
+        self.last_error = reason
+        self._read_at = done_at
+        with _MPT_REGISTRY_LOCK:
+            _MPT_IOC_DISABLED[self._ioc_key] = reason
+        return None
+
+    def reset_circuit_breaker(self):
+        """Manually re-arm this sensor after a fatal circuit-breaker trip."""
+        with self._lock:
+            was_disabled = bool(self.disabled_reason)
+            with _MPT_REGISTRY_LOCK:
+                if _MPT_IOC_DISABLED.pop(self._ioc_key, None) is not None:
+                    was_disabled = True
+            self._gen += 1
+            self.disabled_reason = None
+            self.last_error = None
+            self._page_header = None
+            self._fail_count = 0
+            self._retry_after = self.CACHE_SECONDS
+            self._read_at = None
+            self._last_good = None
+            self._last_good_at = None
+            self.current = None
+            return was_disabled
+
+    @staticmethod
+    def _classify_oserror(exc):
+        if exc.errno in _MPT_FATAL_ERRNOS:
+            return "fatal"
+        if exc.errno in _MPT_TRANSIENT_ERRNOS:
+            return "transient"
+        return "hard"
+
+    def _fatal_reason(self, exc):
+        if exc.errno == errno.ENODATA:
+            return ("%s 触发超时/硬件复位（ENODATA），已永久熔断以保护阵列卡与磁盘；"
+                    "需重启服务或手动重置后才会重试" % self.ctl_device)
+        if exc.errno == errno.EFAULT:
+            return ("%s ioctl ABI 故障（EFAULT），已永久熔断；"
+                    "需重启服务或手动重置后才会重试" % self.ctl_device)
+        return "%s 致命故障（%s），已永久熔断" % (
+            self.ctl_device, exc.strerror or exc)
+
+    def _read_io_unit_page7(self, header):
+        """Return ``(payload_bytes, status_kind, error, new_header, clear_header)``.
+
+        Called without holding ``self._lock`` so slow kernel waits never stall
+        concurrent cached reads.
+        """
+        new_header = None
+        clear_header = False
         flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
         fd = os.open(self.ctl_device, flags)
         try:
-            if self._page_header is None:
+            if header is None:
                 status, version, length, page_type = _mpt_config_request(
                     fd, self.ioc_number, _MPI2_CONFIG_ACTION_PAGE_HEADER
                 )
                 if status != 0:
-                    self.last_error = "IOCStatus=0x%04x" % status
-                    return None, False
+                    return None, "hard", "IOCStatus=0x%04x" % status, None, True
                 if length < 5:
-                    self.last_error = "IO Unit Page 7 长度异常（%d DWORD）" % length
-                    return None, False
+                    return (
+                        None, "hard",
+                        "IO Unit Page 7 长度异常（%d DWORD）" % length,
+                        None, True,
+                    )
                 if (page_type & 0x0F) != _MPI2_CONFIG_PAGETYPE_IO_UNIT:
-                    self.last_error = "IO Unit Page 7 页类型不匹配（0x%02x）" % page_type
-                    return None, False
-                self._page_header = (version, length, page_type)
+                    return (
+                        None, "hard",
+                        "IO Unit Page 7 页类型不匹配（0x%02x）" % page_type,
+                        None, True,
+                    )
+                header = (version, length, page_type)
+                new_header = header
 
-            version, length, page_type = self._page_header
+            version, length, page_type = header
             data_buf = ctypes.create_string_buffer(length * 4)
             status, _ver, _len, _ptype = _mpt_config_request(
                 fd, self.ioc_number, _MPI2_CONFIG_ACTION_PAGE_READ_CURRENT,
@@ -1731,32 +1863,37 @@ class MptHbaSensor(AuxSensor):
                 data_buf=data_buf,
             )
             if status != 0:
-                self._page_header = None
-                self.last_error = "IOCStatus=0x%04x" % status
-                return None, False
-            return data_buf.raw, False
+                return None, "hard", "IOCStatus=0x%04x" % status, None, True
+            return data_buf.raw, "ok", None, new_header, False
         except OSError as exc:
-            transient = exc.errno in _MPT_TRANSIENT_ERRNOS
-            if not transient:
-                self._page_header = None
-            self.last_error = "%s 读取失败（%s）" % (
-                self.ctl_device, exc.strerror or exc)
-            return None, transient
+            kind = self._classify_oserror(exc)
+            if kind != "transient":
+                clear_header = True
+            if kind == "fatal":
+                err = self._fatal_reason(exc)
+            else:
+                err = "%s 读取失败（%s）" % (
+                    self.ctl_device, exc.strerror or exc)
+            return None, kind, err, None, clear_header
         finally:
             os.close(fd)
 
-    def _apply_hard_failure(self, done_at):
+    def _backoff_seconds_locked(self):
         self._fail_count += 1
         self._retry_after = min(
             self.MAX_BACKOFF_SECONDS,
             self.CACHE_SECONDS * (2 ** min(self._fail_count - 1, 5)),
         )
+        return self._retry_after
+
+    def _apply_hard_failure_locked(self, done_at):
+        self._backoff_seconds_locked()
         self.current = None
         self._read_at = done_at
         return None
 
-    def _apply_transient_busy(self, done_at):
-        self._retry_after = self.CACHE_SECONDS
+    def _apply_transient_busy_locked(self, done_at):
+        self._backoff_seconds_locked()
         if (self._last_good is not None and self._last_good_at is not None
                 and 0.0 <= done_at - self._last_good_at <= self.STALE_GRACE_SECONDS):
             self.current = self._last_good
@@ -1765,55 +1902,148 @@ class MptHbaSensor(AuxSensor):
         self._read_at = done_at
         return self.current
 
-    def temperature(self):
-        with self._lock:
-            now = time.monotonic()
-            if (self._read_at is not None
-                    and 0.0 <= now - self._read_at < self._retry_after):
+    def _cached_value_locked(self, now):
+        if self._is_disabled_locked():
+            return None
+        if self._last_good is not None and self._last_good_at is not None:
+            if 0.0 <= now - self._last_good_at <= self.STALE_GRACE_SECONDS:
                 return self.current
-            self.last_error = None
+            self.current = None
+            return None
+        return self.current
 
+    def _start_refresh_locked(self):
+        gen = self._gen
+        self._refresh_in_flight = True
+        self._refresh_done.clear()
+        worker = threading.Thread(
+            target=self._run_refresh,
+            args=(gen,),
+            name="mpt-%s" % self.id,
+            daemon=True,
+        )
+        self._worker = worker
+        try:
+            worker.start()
+        except RuntimeError as exc:
+            self._worker = None
+            self._refresh_in_flight = False
+            self._refresh_done.set()
+            self.last_error = "%s 后台采样线程启动失败（%s）" % (self.ctl_device, exc)
+            self._apply_hard_failure_locked(time.monotonic())
+
+    def _run_refresh(self, gen):
+        try:
+            with self._lock:
+                if self._gen != gen or self._is_disabled_locked():
+                    return
+                header = self._page_header
+
+            payload = None
+            kind = "hard"
+            err = None
+            new_header = None
+            clear_header = False
             try:
-                payload, transient = self._read_io_unit_page7()
+                (payload, kind, err,
+                 new_header, clear_header) = self._read_io_unit_page7(header)
             except OSError as exc:
-                done_at = time.monotonic()
-                transient = exc.errno in _MPT_TRANSIENT_ERRNOS
-                if not transient:
-                    self._page_header = None
-                self.last_error = "%s 无法打开（%s）" % (
-                    self.ctl_device, exc.strerror or exc)
-                if transient:
-                    return self._apply_transient_busy(done_at)
-                return self._apply_hard_failure(done_at)
+                kind = self._classify_oserror(exc)
+                if kind != "transient":
+                    clear_header = True
+                if kind == "fatal":
+                    err = self._fatal_reason(exc)
+                else:
+                    err = "%s 无法打开（%s）" % (
+                        self.ctl_device, exc.strerror or exc)
             except Exception as exc:
-                self._page_header = None
-                self.last_error = "%s 读取异常（%s）" % (self.ctl_device, exc)
-                return self._apply_hard_failure(time.monotonic())
+                kind = "hard"
+                clear_header = True
+                err = "%s 读取异常（%s）" % (self.ctl_device, exc)
 
             done_at = time.monotonic()
-            if payload is None:
-                if transient:
-                    return self._apply_transient_busy(done_at)
-                return self._apply_hard_failure(done_at)
+            value = None
+            reason = None
+            if payload is not None:
+                try:
+                    value, reason = _parse_mpt_io_unit_page7(payload)
+                except Exception as exc:
+                    value = None
+                    reason = "IO Unit Page 7 解析异常（%s）" % exc
 
-            try:
-                value, reason = _parse_mpt_io_unit_page7(payload)
-            except Exception as exc:
-                self.last_error = "IO Unit Page 7 解析异常（%s）" % exc
-                return self._apply_hard_failure(done_at)
+            with self._lock:
+                if self._gen != gen or self._is_disabled_locked():
+                    return
+                if clear_header:
+                    self._page_header = None
+                elif new_header is not None:
+                    self._page_header = new_header
 
-            if value is None:
-                self.last_error = reason
-                return self._apply_hard_failure(done_at)
+                if kind == "fatal":
+                    self._trip_circuit_breaker_locked(err, done_at)
+                    return
+                if payload is None:
+                    self.last_error = err
+                    if kind == "transient":
+                        self._apply_transient_busy_locked(done_at)
+                    else:
+                        self._apply_hard_failure_locked(done_at)
+                    return
+                if value is None:
+                    self.last_error = reason
+                    self._apply_hard_failure_locked(done_at)
+                    return
 
-            self._fail_count = 0
-            self._retry_after = self.CACHE_SECONDS
-            self._last_good = value
-            self._last_good_at = done_at
-            self.last_error = None
-            self.current = value
-            self._read_at = done_at
-            return value
+                self._fail_count = 0
+                self._retry_after = self.CACHE_SECONDS
+                self._last_good = value
+                self._last_good_at = done_at
+                self.last_error = None
+                self.current = value
+                self._read_at = done_at
+        finally:
+            with self._lock:
+                if self._worker is threading.current_thread():
+                    self._worker = None
+                    self._refresh_in_flight = False
+                    self._refresh_done.set()
+
+    def wait_refresh(self, timeout=2.0):
+        """Wait for any in-flight background sample to complete."""
+        return self._refresh_done.wait(timeout=timeout)
+
+    def cached_reading(self):
+        """Return ``(temperature, error_reason)`` without probing hardware."""
+        with self._lock:
+            if self._is_disabled_locked():
+                return None, self.disabled_reason
+            value = self._cached_value_locked(time.monotonic())
+            return value, (None if value is not None else self.last_error)
+
+    def temperature(self):
+        """Non-blocking cached read; starts one background worker when due."""
+        with self._lock:
+            if self._is_disabled_locked():
+                return None
+            now = time.monotonic()
+            cached = self._cached_value_locked(now)
+            due = (
+                self._read_at is None
+                or now < self._read_at
+                or now - self._read_at >= self._retry_after
+            )
+            if due and not self._refresh_in_flight:
+                self._start_refresh_locked()
+            return cached
+
+    def as_dict(self):
+        with self._lock:
+            data = AuxSensor.as_dict(self)
+            if self.last_error:
+                data["last_error"] = self.last_error
+            if self.disabled_reason:
+                data["disabled_reason"] = self.disabled_reason
+            return data
 
 
 def _scsi_host_pci_address(host_path):
@@ -1838,8 +2068,25 @@ def _hba_label(host_path, driver, ioc_number):
     return "阵列卡 %s" % name
 
 
+def _get_or_create_hba_sensor(registry_key, ident, ctl_device, driver,
+                              ioc_number, label, host=None):
+    """Return the process-wide singleton :class:`MptHbaSensor` for a host."""
+    with _MPT_REGISTRY_LOCK:
+        sensor = _MPT_SENSOR_REGISTRY.get(registry_key)
+        if sensor is None:
+            sensor = MptHbaSensor(
+                ident, ctl_device, driver, ioc_number, label, host=host
+            )
+            _MPT_SENSOR_REGISTRY[registry_key] = sensor
+        else:
+            sensor.id = ident
+            sensor.label = label
+            sensor.host = host
+        return sensor
+
+
 def _discover_hba_sensors(scsi_host_glob=None):
-    """Discover Broadcom / LSI Fusion-MPT HBA hosts from sysfs."""
+    """Discover Broadcom / LSI Fusion-MPT HBA hosts from sysfs via singleton registry."""
     if scsi_host_glob is None:
         scsi_host_glob = _SCSI_HOST_GLOB
     hosts = []
@@ -1851,63 +2098,89 @@ def _discover_hba_sensors(scsi_host_glob=None):
         host_name = os.path.basename(host_path)
         match = _SCSI_HOST_INDEX.search(host_name)
         host_index = int(match.group(1)) if match else 0
-        ioc_number = read_int(os.path.join(host_path, "unique_id"))
-        if ioc_number is None:
-            ioc_number = 0
+        raw_unique_id = read_int(os.path.join(host_path, "unique_id"))
+        has_unique_id = raw_unique_id is not None
+        ioc_number = raw_unique_id if has_unique_id else 0
         hosts.append((driver, ioc_number, host_index, host_name, host_path,
-                      ctl_device))
+                      ctl_device, has_unique_id))
     hosts.sort()
 
-    sensors = []
+    entries = []
     seen = set()
-    for driver, ioc_number, _idx, host_name, host_path, ctl_device in hosts:
+    seen_registry_keys = set()
+    for (driver, ioc_number, _idx, host_name, host_path, ctl_device,
+         has_unique_id) in hosts:
+        registry_key = (
+            (ctl_device, ioc_number) if has_unique_id
+            else (ctl_device, ioc_number, host_name)
+        )
+        if registry_key in seen_registry_keys:
+            continue
+        seen_registry_keys.add(registry_key)
         ident = "hba:%s%d:temp1" % (driver, ioc_number)
         if ident in seen:
             ident = "hba:%s:%s:temp1" % (driver, host_name)
         seen.add(ident)
         label = _hba_label(host_path, driver, ioc_number)
-        sensors.append(
-            MptHbaSensor(ident, ctl_device, driver, ioc_number, label,
-                         host=host_name)
-        )
+        entries.append({
+            "registry_key": registry_key,
+            "id": ident,
+            "ctl_device": ctl_device,
+            "driver": driver,
+            "ioc_number": ioc_number,
+            "label": label,
+            "host": host_name,
+        })
 
     counts = {}
-    for sensor in sensors:
-        counts[sensor.label] = counts.get(sensor.label, 0) + 1
+    for entry in entries:
+        counts[entry["label"]] = counts.get(entry["label"], 0) + 1
     dup_labels = sorted(label for label, count in counts.items() if count > 1)
     for label in dup_labels:
-        group = [sensor for sensor in sensors if sensor.label == label]
-        other_labels = {s.label for s in sensors if s not in group}
+        group = [entry for entry in entries if entry["label"] == label]
+        other_labels = {e["label"] for e in entries if e not in group}
         ioc_candidates = [
-            sensor.label if sensor.label.endswith("#%d" % sensor.ioc_number)
-            else "%s #%d" % (sensor.label, sensor.ioc_number)
-            for sensor in group
+            entry["label"] if entry["label"].endswith("#%d" % entry["ioc_number"])
+            else "%s #%d" % (entry["label"], entry["ioc_number"])
+            for entry in group
         ]
         if (len(set(ioc_candidates)) == len(group)
                 and not (set(ioc_candidates) & other_labels)):
-            for sensor, new_label in zip(group, ioc_candidates):
-                sensor.label = new_label
+            for entry, new_label in zip(group, ioc_candidates):
+                entry["label"] = new_label
             continue
         driver_candidates = [
-            "%s (%s#%d)" % (sensor.label, sensor.driver, sensor.ioc_number)
-            for sensor in group
+            "%s (%s#%d)" % (entry["label"], entry["driver"], entry["ioc_number"])
+            for entry in group
         ]
         if (len(set(driver_candidates)) == len(group)
                 and not (set(driver_candidates) & other_labels)):
-            for sensor, new_label in zip(group, driver_candidates):
-                sensor.label = new_label
+            for entry, new_label in zip(group, driver_candidates):
+                entry["label"] = new_label
             continue
-        for sensor in group:
-            sensor.label = "%s (%s)" % (sensor.label, sensor.host)
-    return sensors
+        for entry in group:
+            entry["label"] = "%s (%s)" % (entry["label"], entry["host"])
+
+    return [
+        _get_or_create_hba_sensor(
+            entry["registry_key"], entry["id"], entry["ctl_device"],
+            entry["driver"], entry["ioc_number"], entry["label"],
+            host=entry["host"],
+        )
+        for entry in entries
+    ]
 
 
 def list_hba_sensors():
-    """Broadcom / LSI HBA sensors that currently return a valid temperature."""
-    sensors = []
-    for sensor in _discover_hba_sensors():
-        if sensor.temperature() is not None:
-            sensors.append(sensor)
+    """All discovered Broadcom / LSI HBA singleton sensors.
+
+    Every discovered host is registered even if its initial sample is still in
+    flight or returned transient ``EAGAIN``/``EBUSY`` (reporting ``None`` plus
+    ``last_error`` until the background probe succeeds).
+    """
+    sensors = _discover_hba_sensors()
+    for sensor in sensors:
+        sensor.temperature()
     return sensors
 
 
@@ -2015,13 +2288,13 @@ def list_temp_inventory(aux_sensors=None):
     for sensor in _discover_hba_sensors():
         active = cached_hba.get(sensor.id)
         reader = active if active is not None else sensor
-        value = reader.temperature()
+        value, last_error = reader.cached_reading()
         if value is not None:
             role = "aux"
             reason = None
         else:
             role = "skipped"
-            reason = reader.last_error or "读数为 0 或无法读取"
+            reason = last_error or "读数为 0 或无法读取"
         rows.append({
             "id": sensor.id,
             "chip": sensor.chip,

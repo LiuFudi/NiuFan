@@ -18,6 +18,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 
 sys.dont_write_bytecode = True
 
@@ -169,6 +170,13 @@ class FakeMptHarness:
 class FakeFcntl:
     def __init__(self, handler):
         self.ioctl = handler
+
+
+def sample_sync(sensor, timeout=2.0):
+    """Trigger a non-blocking sample on ``sensor``, wait, and return cached value."""
+    sensor.temperature()
+    sensor.wait_refresh(timeout=timeout)
+    return sensor.cached_reading()[0]
 
 
 def _make_host(root, host_name, proc_name, unique_id=None, board_name=None,
@@ -404,6 +412,7 @@ def check_abi_and_parsing(check):
 
 
 def check_discovery(check, tmpdir):
+    fanhardware._reset_hba_registry(clear=True)
     _make_host(tmpdir, "host0", "ahci", unique_id=0, board_name="AHCI")
     _make_host(tmpdir, "host1", "mpt3sas", unique_id=0,
                board_name="Example HBA A", version_product="Example Controller A")
@@ -436,6 +445,7 @@ def check_discovery(check, tmpdir):
     )
 
     # Dual identical HBA disambiguation + PCI fallback when board/product absent
+    fanhardware._reset_hba_registry(clear=True)
     dual_dir = os.path.join(tmpdir, "dual")
     _make_host(dual_dir, "host0", "mpt3sas", unique_id=0, board_name="Example HBA A")
     _make_host(dual_dir, "host1", "mpt3sas", unique_id=1, board_name="Example HBA A")
@@ -463,6 +473,7 @@ def check_discovery(check, tmpdir):
     )
 
     # Mixed mpt2sas + mpt3sas with same board_name (both unique_id=0)
+    fanhardware._reset_hba_registry(clear=True)
     mixed_dir = os.path.join(tmpdir, "mixed")
     _make_host(mixed_dir, "host0", "mpt2sas", unique_id=0, board_name="OEM-SAS")
     _make_host(mixed_dir, "host1", "mpt3sas", unique_id=0, board_name="OEM-SAS")
@@ -478,6 +489,7 @@ def check_discovery(check, tmpdir):
     )
 
     # Same driver with missing unique_id (both default to 0) and empty names
+    fanhardware._reset_hba_registry(clear=True)
     nodid_dir = os.path.join(tmpdir, "nodid")
     _make_host(nodid_dir, "host0", "mpt3sas", unique_id=None)
     _make_host(nodid_dir, "host1", "mpt3sas", unique_id=None)
@@ -500,6 +512,7 @@ def check_discovery(check, tmpdir):
     )
 
     # Cross-group label collision: existing "Example HBA A #0" alongside two "Example HBA A"
+    fanhardware._reset_hba_registry(clear=True)
     xgroup_dir = os.path.join(tmpdir, "xgroup")
     _make_host(xgroup_dir, "host0", "mpt3sas", unique_id=0, board_name="Example HBA A")
     _make_host(xgroup_dir, "host1", "mpt3sas", unique_id=1, board_name="Example HBA A")
@@ -519,20 +532,28 @@ def check_discovery(check, tmpdir):
     try:
         fanhardware._pci_label = lambda _addr: None
         for trial in range(30):
+            fanhardware._reset_hba_registry(clear=True)
             tdir = os.path.join(tmpdir, "rand_topo_%d" % trial)
             n_hosts = rng.randint(1, 5)
+            expected_keys = set()
             for idx in range(n_hosts):
                 drv = rng.choice(["mpt2sas", "mpt3sas"])
                 uid = rng.choice([None, 0, 1])
                 bname = rng.choice([None, "OEM-HBA", "Example HBA A"])
-                _make_host(tdir, "host%d" % idx, drv, unique_id=uid,
+                host_name = "host%d" % idx
+                _make_host(tdir, host_name, drv, unique_id=uid,
                            board_name=bname)
+                ctl = fanhardware.MPT_HBA_DEVICES[drv]
+                expected_keys.add(
+                    (ctl, uid) if uid is not None else (ctl, 0, host_name)
+                )
             found = fanhardware._discover_hba_sensors(
                 os.path.join(tdir, "scsi_host", "host*")
             )
-            if (len(found) != n_hosts
-                    or len({s.id for s in found}) != n_hosts
-                    or len({s.label for s in found}) != n_hosts
+            if (len(found) != len(expected_keys)
+                    or len({id(s) for s in found}) != len(found)
+                    or len({s.id for s in found}) != len(found)
+                    or len({s.label for s in found}) != len(found)
                     or not all(s.id.startswith("hba:") for s in found)):
                 topo_ok = False
                 break
@@ -545,6 +566,7 @@ def check_discovery(check, tmpdir):
 
 
 def check_ioctl_protocol_and_caching(check):
+    fanhardware._reset_hba_registry(clear=True)
     harness = FakeMptHarness({
         ("/dev/mpt3ctl", 0): {
             "version": 5,
@@ -572,7 +594,7 @@ def check_ioctl_protocol_and_caching(check):
         sensor = fanhardware.MptHbaSensor(
             "hba:mpt3sas0:temp1", "/dev/mpt3ctl", "mpt3sas", 0, "阵列卡 Example HBA A"
         )
-        t1 = sensor.temperature()
+        t1 = sample_sync(sensor)
         check.case(t1 == 57.0 and sensor.current == 57.0,
                    "首次读取返回 57.0 C")
         check.case(
@@ -604,14 +626,14 @@ def check_ioctl_protocol_and_caching(check):
         harness.devices[("/dev/mpt3ctl", 0)]["payload"] = build_io_unit_page7(
             ioc_temp=62, ioc_unit=2
         )
-        t2 = sensor.temperature()
+        t2 = sample_sync(sensor)
         check.case(t2 == 57.0 and len(harness.ioctl_calls) == 2,
                    "10 秒缓存期内复用上次读数，不重复调用固件 ioctl")
 
         # After CACHE_SECONDS (even if system wall clock stepped backwards by 1h)
         wall[0] -= 3600.0
         now[0] += 6.0
-        t3 = sensor.temperature()
+        t3 = sample_sync(sensor)
         check.case(
             t3 == 62.0 and len(harness.ioctl_calls) == 3
             and harness.ioctl_calls[2]["action"] == 0x01
@@ -632,11 +654,11 @@ def check_ioctl_protocol_and_caching(check):
             return base_ioctl(fd, req, cmd, mutate)
 
         fanhardware.fcntl = FakeFcntl(slow_ioctl)
-        t_slow = sensor.temperature()
+        t_slow = sample_sync(sensor)
         fanhardware.fcntl = FakeFcntl(harness.fake_ioctl)
         calls_after_slow = len(harness.ioctl_calls)
         now[0] += 5.0
-        t_slow_cached = sensor.temperature()
+        t_slow_cached = sample_sync(sensor)
         check.case(
             t_slow == 65.0 and t_slow_cached == 65.0
             and len(harness.ioctl_calls) == calls_after_slow,
@@ -649,14 +671,14 @@ def check_ioctl_protocol_and_caching(check):
         harness.devices[("/dev/mpt3ctl", 0)]["payload"] = build_io_unit_page7(
             ioc_temp=58, ioc_unit=2
         )
-        t4 = sensor.temperature()
+        t4 = sample_sync(sensor)
         check.case(t4 == 58.0,
                    "IOCStatus 仅置位 0x8000（LOG_INFO_AVAILABLE）时仍按成功处理")
 
         # Non-zero IOCStatus on READ_CURRENT -> returns None and clears header cache
         now[0] += 11.0
         harness.devices[("/dev/mpt3ctl", 0)]["read_status"] = 0x0022
-        t5 = sensor.temperature()
+        t5 = sample_sync(sensor)
         check.case(
             t5 is None and sensor._page_header is None and "0x0022" in (sensor.last_error or ""),
             "READ_CURRENT 返回非零 IOCStatus 时返回 None 并清空头缓存",
@@ -666,7 +688,7 @@ def check_ioctl_protocol_and_caching(check):
         now[0] += 11.0
         harness.devices[("/dev/mpt3ctl", 0)]["read_status"] = 0
         before = len(harness.ioctl_calls)
-        t6 = sensor.temperature()
+        t6 = sample_sync(sensor)
         check.case(
             t6 == 58.0 and len(harness.ioctl_calls) == before + 2
             and harness.ioctl_calls[before]["action"] == 0x00
@@ -678,7 +700,7 @@ def check_ioctl_protocol_and_caching(check):
         sensor._page_header = None
         now[0] += 11.0
         harness.devices[("/dev/mpt3ctl", 0)]["header_status"] = 0x0021
-        t7 = sensor.temperature()
+        t7 = sample_sync(sensor)
         check.case(t7 is None and sensor._page_header is None,
                    "PAGE_HEADER 返回非零 IOCStatus 时安全返回 None")
         harness.devices[("/dev/mpt3ctl", 0)]["header_status"] = 0
@@ -686,17 +708,17 @@ def check_ioctl_protocol_and_caching(check):
         # Invalid short page length from PAGE_HEADER
         now[0] += 11.0
         harness.devices[("/dev/mpt3ctl", 0)]["length"] = 3
-        t8 = sensor.temperature()
+        t8 = sample_sync(sensor)
         check.case(t8 is None and sensor._page_header is None,
                    "PAGE_HEADER 返回过短长度（< 5 DWORD）时安全返回 None")
         harness.devices[("/dev/mpt3ctl", 0)]["length"] = 10
 
         # OSError during ioctl closes fd and clears header cache
-        now[0] += 11.0
-        sensor.temperature()  # re-prime header cache
+        now[0] += 21.0
+        sample_sync(sensor)  # re-prime header cache
         now[0] += 11.0
         harness.devices[("/dev/mpt3ctl", 0)]["ioctl_error"] = OSError(errno.EIO, "I/O error")
-        t9 = sensor.temperature()
+        t9 = sample_sync(sensor)
         check.case(
             t9 is None and sensor._page_header is None and not harness._open_fds,
             "ioctl 抛 OSError 时返回 None、清空头缓存且关闭 fd",
@@ -718,7 +740,7 @@ def check_ioctl_protocol_and_caching(check):
         attr_sensor = fanhardware.MptHbaSensor(
             "hba:mpt3sas0:temp1", "/dev/mpt3ctl", "mpt3sas", 0, "阵列卡 Example HBA A"
         )
-        t_attr = attr_sensor.temperature()
+        t_attr = sample_sync(attr_sensor)
         check.case(
             t_attr == 59.0
             and len(attr_harness.ioctl_calls) == 2
@@ -729,96 +751,136 @@ def check_ioctl_protocol_and_caching(check):
         fanhardware.os.close = harness.fake_close
         fanhardware.fcntl = FakeFcntl(harness.fake_ioctl)
 
-        # P2-3: Transient EAGAIN/EBUSY keeps last good reading within 60s grace window
-        # without dropping _page_header cache; expires to None after grace window.
+        # Transient EAGAIN/EBUSY: keeps last good reading within 60s grace window
+        # without dropping _page_header cache, uses bounded exponential backoff
+        # (10 -> 20 -> 40 -> ... -> 300s), and expires to None past grace window.
         busy_sensor = fanhardware.MptHbaSensor(
             "hba:mpt3sas0:temp1", "/dev/mpt3ctl", "mpt3sas", 0, "阵列卡 Example HBA A"
         )
         harness.devices[("/dev/mpt3ctl", 0)]["payload"] = build_io_unit_page7(
             ioc_temp=68, ioc_unit=2
         )
-        check.case(busy_sensor.temperature() == 68.0, "建立基线有效读数 68.0 C 用于瞬时忙态测试")
+        check.case(sample_sync(busy_sensor) == 68.0, "建立基线有效读数 68.0 C 用于瞬时忙态测试")
         saved_header = busy_sensor._page_header
         harness.devices[("/dev/mpt3ctl", 0)]["ioctl_error"] = BlockingIOError(
             errno.EAGAIN, "Resource temporarily unavailable"
         )
+        c0 = len(harness.ioctl_calls)
         now[0] += 11.0
-        t_busy_1 = busy_sensor.temperature()
+        t_busy_1 = sample_sync(busy_sensor)  # fail #1 -> retry after 10s
+        c1 = len(harness.ioctl_calls)
         check.case(
             t_busy_1 == 68.0 and busy_sensor._page_header == saved_header
             and bool(busy_sensor.last_error),
             "瞬时 EAGAIN 在 60 秒宽限期内沿用上次有效读数（68.0 C）且保留页头缓存",
         )
-        now[0] += 65.0
-        t_busy_expired = busy_sensor.temperature()
+        now[0] += 11.0
+        sample_sync(busy_sensor)  # fail #2 -> retry after 20s
+        c2 = len(harness.ioctl_calls)
+        now[0] += 15.0  # < 20s: must NOT retry yet
+        sample_sync(busy_sensor)
+        c3 = len(harness.ioctl_calls)
+        now[0] += 10.0  # total 25s >= 20s: fail #3 -> retry after 40s
+        sample_sync(busy_sensor)
+        c4 = len(harness.ioctl_calls)
+        now[0] += 30.0  # < 40s: must NOT retry yet
+        sample_sync(busy_sensor)
+        c5 = len(harness.ioctl_calls)
+        check.case(
+            c1 > c0 and c2 > c1 and c3 == c2 and c4 > c3 and c5 == c4,
+            "瞬时 EAGAIN 触发单调时钟指数退避（10s -> 20s -> 40s）",
+        )
+        now[0] += 15.0  # elapsed since last good > 60s grace
+        t_busy_expired = sample_sync(busy_sensor)
         check.case(
             t_busy_expired is None and bool(busy_sensor.last_error),
             "持续 EAGAIN 超过 60 秒宽限期后转为 None 以便触发安全降级",
         )
         harness.devices[("/dev/mpt3ctl", 0)]["ioctl_error"] = None
-        now[0] += 11.0
-        check.case(busy_sensor.temperature() == 68.0, "EAGAIN 恢复后立即恢复正常读数")
-
-        # P2-1: Consecutive hard errors trigger exponential backoff (10 -> 20 -> 40 -> ... -> 300s)
-        backoff_sensor = fanhardware.MptHbaSensor(
-            "hba:mpt3sas0:temp1", "/dev/mpt3ctl", "mpt3sas", 0, "阵列卡 Example HBA A"
-        )
-        harness.devices[("/dev/mpt3ctl", 0)]["ioctl_error"] = OSError(errno.ENODATA, "No data available")
-        c0 = len(harness.ioctl_calls)
-        backoff_sensor.temperature()  # fail #1 -> retry after 10s
-        c1 = len(harness.ioctl_calls)
-        now[0] += 11.0
-        backoff_sensor.temperature()  # fail #2 -> retry after 20s
-        c2 = len(harness.ioctl_calls)
-        now[0] += 15.0  # < 20s: must NOT retry yet
-        backoff_sensor.temperature()
-        c3 = len(harness.ioctl_calls)
-        now[0] += 10.0  # total 25s >= 20s: retries -> fail #3 -> retry after 40s
-        backoff_sensor.temperature()
-        c4 = len(harness.ioctl_calls)
-        now[0] += 30.0  # < 40s: must NOT retry yet
-        backoff_sensor.temperature()
-        c5 = len(harness.ioctl_calls)
-        harness.devices[("/dev/mpt3ctl", 0)]["ioctl_error"] = None
-        now[0] += 15.0  # total 45s >= 40s: succeeds and resets backoff to 10s
-        t_rec = backoff_sensor.temperature()
+        now[0] += 100.0  # past backoff
+        t_rec = sample_sync(busy_sensor)
         c6 = len(harness.ioctl_calls)
         now[0] += 11.0
-        backoff_sensor.temperature()
+        sample_sync(busy_sensor)
         c7 = len(harness.ioctl_calls)
         check.case(
-            c1 > c0 and c2 > c1 and c3 == c2 and c4 > c3 and c5 == c4
-            and t_rec == 68.0 and c6 > c5 and c7 > c6,
-            "连续硬错误触发指数退避（10s -> 20s -> 40s），恢复后重置回 10s",
+            t_rec == 68.0 and c7 > c6,
+            "EAGAIN 恢复后立即恢复正常读数并重置退避回 10s",
         )
 
-        # P3-1: Unexpected non-OSError exception is caught inside temperature()
+        # Fatal ENODATA / EFAULT: PERMANENT circuit breaker (never retries even past 300s)
+        fanhardware._reset_hba_registry(clear=True)
+        for fatal_errno, fatal_label in (
+            (errno.ENODATA, "ENODATA"),
+            (errno.EFAULT, "EFAULT"),
+        ):
+            fanhardware._reset_hba_registry(clear=True)
+            fatal_sensor = fanhardware.MptHbaSensor(
+                "hba:mpt3sas0:temp1", "/dev/mpt3ctl", "mpt3sas", 0, "阵列卡 Example HBA A"
+            )
+            harness.devices[("/dev/mpt3ctl", 0)]["ioctl_error"] = OSError(
+                fatal_errno, "fatal %s" % fatal_label
+            )
+            c0 = len(harness.ioctl_calls)
+            t_fatal = sample_sync(fatal_sensor)
+            c1 = len(harness.ioctl_calls)
+            for _ in range(10):
+                now[0] += 1000.0  # far beyond 300s
+                t_after = sample_sync(fatal_sensor)
+                if t_after is not None:
+                    break
+            c2 = len(harness.ioctl_calls)
+            # Even a brand new instance targeting the same (ctl_device, ioc) stays blocked
+            twin = fanhardware.MptHbaSensor(
+                "hba:mpt3sas0:temp1", "/dev/mpt3ctl", "mpt3sas", 0, "阵列卡 Example HBA A"
+            )
+            t_twin = sample_sync(twin)
+            c3 = len(harness.ioctl_calls)
+            check.case(
+                t_fatal is None and bool(fatal_sensor.disabled_reason)
+                and c1 > c0 and c2 == c1 and t_twin is None and c3 == c1
+                and bool(twin.disabled_reason),
+                "%s 永久触发熔断（10 次超 300s 调用及同 IOC 新实例均为 0 次额外 ioctl）"
+                % fatal_label,
+            )
+            # Explicit manual reset re-arms the breaker
+            harness.devices[("/dev/mpt3ctl", 0)]["ioctl_error"] = None
+            was_reset = fatal_sensor.reset_circuit_breaker()
+            t_reset = sample_sync(fatal_sensor)
+            check.case(
+                was_reset and fatal_sensor.disabled_reason is None
+                and t_reset == 68.0,
+                "%s 熔断可通过 reset_circuit_breaker() 手动重置并恢复读取" % fatal_label,
+            )
+
+        # P3-1: Unexpected non-OSError exception is caught inside worker
         boom_sensor = fanhardware.MptHbaSensor(
             "hba:mpt3sas0:temp1", "/dev/mpt3ctl", "mpt3sas", 0, "阵列卡 Example HBA A"
         )
-        boom_sensor._read_io_unit_page7 = lambda: (_ for _ in ()).throw(ValueError("boom"))
+        boom_sensor._read_io_unit_page7 = lambda _h: (_ for _ in ()).throw(ValueError("boom"))
         try:
-            t_boom = boom_sensor.temperature()
+            t_boom = sample_sync(boom_sensor)
             caught_boom = (t_boom is None and "boom" in (boom_sensor.last_error or ""))
         except Exception:
             caught_boom = False
-        check.case(caught_boom, "非 OSError 异常在 temperature() 内被兜底捕获不逃逸")
+        check.case(caught_boom, "非 OSError 异常在后台采样内被兜底捕获不逃逸")
 
         # PermissionError / FileNotFoundError on open
         now[0] += 11.0
         harness.devices[("/dev/mpt3ctl", 0)]["open_error"] = PermissionError(
             errno.EACCES, "Permission denied", "/dev/mpt3ctl"
         )
-        t10 = sensor.temperature()
+        t10 = sample_sync(sensor)
         check.case(t10 is None and "无法打开" in (sensor.last_error or ""),
                    "PermissionError 时安全返回 None 并记录错误原因")
 
         missing = fanhardware.MptHbaSensor(
             "hba:mpt2sas0:temp1", "/dev/mpt2ctl", "mpt2sas", 0, "阵列卡 LSISAS2008"
         )
-        check.case(missing.temperature() is None and "无法打开" in (missing.last_error or ""),
+        check.case(sample_sync(missing) is None and "无法打开" in (missing.last_error or ""),
                    "设备节点缺失（FileNotFoundError）时安全返回 None")
     finally:
+        fanhardware._reset_hba_registry(clear=True)
         fanhardware.os.open = saved_open
         fanhardware.os.close = saved_close
         fanhardware.fcntl = saved_fcntl
@@ -827,6 +889,7 @@ def check_ioctl_protocol_and_caching(check):
 
 
 def check_integration(check, tmpdir):
+    fanhardware._reset_hba_registry(clear=True)
     scsi_root = os.path.join(tmpdir, "integration")
     _make_host(scsi_root, "host0", "mpt3sas", unique_id=0,
                board_name="Example HBA A", version_product="Example Controller A")
@@ -885,33 +948,52 @@ def check_integration(check, tmpdir):
         fanhardware.read_cpu = lambda: (40.0, "coretemp (hwmon)")
         fanhardware.detect_other_controllers = lambda: []
 
-        # 1. list_hba_sensors() returns only readable HBA
+        # 1. list_hba_sensors() registers every discovered HBA (including unreadable/busy)
         hbas = fanhardware.list_hba_sensors()
+        for s in hbas:
+            s.wait_refresh(timeout=2.0)
+        by_hba_id = {s.id: s for s in hbas}
+        s3 = by_hba_id.get("hba:mpt3sas0:temp1")
+        s2 = by_hba_id.get("hba:mpt2sas0:temp1")
         check.case(
-            len(hbas) == 1 and hbas[0].id == "hba:mpt3sas0:temp1"
-            and hbas[0].current == 57.0,
-            "list_hba_sensors 只返回可读的阵列卡传感器，自动忽略权限不足的节点",
+            len(hbas) == 2 and s3 is not None and s3.current == 57.0
+            and s2 is not None and s2.current is None and bool(s2.last_error),
+            "list_hba_sensors 注册全部已发现阵列卡（含暂不可读节点，报告 None + last_error）",
+        )
+
+        # Singleton registry invariant: list_hba_sensors / _discover_hba_sensors share exact objects
+        hbas_again = fanhardware.list_hba_sensors()
+        check.case(
+            len(hbas_again) == 2
+            and all(a is b for a, b in zip(hbas, hbas_again)),
+            "进程级单例注册表保证多次发现返回完全相同的 MptHbaSensor 实例",
         )
 
         # 2. list_aux_sensors() merges motherboard + HBA in AUX_KIND_ORDER
         aux = fanhardware.list_aux_sensors()
         aux_ids = [s.id for s in aux]
         check.case(
-            len(aux) == 2 and aux[0].kind == "board"
-            and aux[1].id == "hba:mpt3sas0:temp1" and aux[1].kind == "other",
-            "list_aux_sensors 按 board -> other 顺序合并主板与阵列卡传感器（%s）" % aux_ids,
+            len(aux) == 3 and aux[0].kind == "board"
+            and "hba:mpt3sas0:temp1" in aux_ids
+            and "hba:mpt2sas0:temp1" in aux_ids
+            and all(s.kind == "other" for s in aux[1:]),
+            "list_aux_sensors 按 board -> other 顺序合并主板与全部阵列卡传感器（%s）" % aux_ids,
         )
 
         # 3. list_temp_inventory() lists both readable (aux) and unreadable (skipped) HBA
+        # without issuing any new ioctls
+        calls_before_inv = len(harness.ioctl_calls)
         inv = fanhardware.list_temp_inventory()
+        calls_after_inv = len(harness.ioctl_calls)
         by_id = {row["id"]: row for row in inv}
         row_ok = by_id.get("hba:mpt3sas0:temp1")
         row_denied = by_id.get("hba:mpt2sas0:temp1")
         check.case(
             row_ok is not None and row_ok["role"] == "aux"
             and row_ok["temperature"] == 57.0 and row_ok["reason"] is None
-            and row_ok["chip"] == "mpt3sas",
-            "list_temp_inventory 正常列出可读阵列卡（role=aux, 57.0 C）",
+            and row_ok["chip"] == "mpt3sas"
+            and calls_after_inv == calls_before_inv,
+            "list_temp_inventory 正常列出可读阵列卡（role=aux, 57.0 C）且 0 次额外 ioctl",
         )
         check.case(
             row_denied is not None and row_denied["role"] == "skipped"
@@ -986,6 +1068,7 @@ def check_integration(check, tmpdir):
         for s in ctrl.aux:
             if s.id == "hba:mpt3sas0:temp1":
                 s._read_at = None
+                sample_sync(s)
         ctrl._read_sources()
         eff_hot = ctrl._effective_temperature(["cpu", hba_key])
         check.case(
@@ -999,6 +1082,7 @@ def check_integration(check, tmpdir):
         for s in ctrl.aux:
             if s.id == "hba:mpt3sas0:temp1":
                 s._read_at = None
+                sample_sync(s)
         ctrl._read_sources()
 
         status = ctrl.status()
@@ -1075,6 +1159,335 @@ def check_integration(check, tmpdir):
             "无阵列卡机器上 list_hba_sensors 返回空列表且零副作用",
         )
     finally:
+        fanhardware._reset_hba_registry(clear=True)
+        fanhardware.os.open = saved["open"]
+        fanhardware.os.close = saved["close"]
+        fanhardware.fcntl = saved["fcntl"]
+        fanhardware._SCSI_HOST_GLOB = saved["glob"]
+        fanhardware.hwmon_nodes = saved["hwmon_nodes"]
+        fanhardware.find_controller = saved["find_controller"]
+        fanhardware.ensure_modules = saved["ensure_modules"]
+        fanhardware.list_disk_sensors = saved["list_disk_sensors"]
+        fanhardware.list_gpu_sensors = saved["list_gpu_sensors"]
+        fanhardware.read_cpu = saved["read_cpu"]
+        fanhardware.detect_other_controllers = saved["detect_other_controllers"]
+
+
+def check_fault_injection_and_security(check, tmpdir):
+    """Fault-injection tests for circuit breaker, async sampling, fail-safe & TCP auth."""
+    fanhardware._reset_hba_registry(clear=True)
+    scsi_root = os.path.join(tmpdir, "fault_inj")
+    _make_host(scsi_root, "host0", "mpt3sas", unique_id=0, board_name="Example HBA A")
+    hwmon_dir = os.path.join(tmpdir, "fault_hwmon")
+    os.makedirs(hwmon_dir, exist_ok=True)
+    for name, value in (
+        ("name", "nct6796"),
+        ("pwm1", "100"),
+        ("pwm1_enable", "1"),
+        ("fan1_input", "1000"),
+    ):
+        with open(os.path.join(hwmon_dir, name), "w", encoding="utf-8") as handle:
+            handle.write(value)
+
+    harness = FakeMptHarness({
+        ("/dev/mpt3ctl", 0): {
+            "version": 5,
+            "length": 10,
+            "ioctl_error": OSError(errno.ENODATA, "No data available"),
+        }
+    })
+    saved = {
+        "open": fanhardware.os.open,
+        "close": fanhardware.os.close,
+        "fcntl": fanhardware.fcntl,
+        "glob": fanhardware._SCSI_HOST_GLOB,
+        "hwmon_nodes": fanhardware.hwmon_nodes,
+        "find_controller": fanhardware.find_controller,
+        "ensure_modules": fanhardware.ensure_modules,
+        "list_disk_sensors": fanhardware.list_disk_sensors,
+        "list_gpu_sensors": fanhardware.list_gpu_sensors,
+        "read_cpu": fanhardware.read_cpu,
+        "detect_other_controllers": fanhardware.detect_other_controllers,
+    }
+    try:
+        fanhardware.os.open = harness.fake_open
+        fanhardware.os.close = harness.fake_close
+        fanhardware.fcntl = FakeFcntl(harness.fake_ioctl)
+        fanhardware._SCSI_HOST_GLOB = os.path.join(scsi_root, "scsi_host", "host*")
+        fanhardware.hwmon_nodes = lambda: []
+        profile = fanhardware.profile_for("nct6796")
+        fanhardware.find_controller = lambda *_a, **_kw: (hwmon_dir, "nct6796", profile)
+        fanhardware.ensure_modules = lambda *_a, **_kw: []
+        fanhardware.list_disk_sensors = lambda: []
+        fanhardware.list_gpu_sensors = lambda: []
+        cpu_temp = [40.0]
+        fanhardware.read_cpu = lambda: (cpu_temp[0], "coretemp (hwmon)")
+        fanhardware.detect_other_controllers = lambda: []
+
+        # 1. ENODATA trips permanent circuit breaker:
+        #    0 subsequent ioctl calls across 10 temperature() AND 10 list_temp_inventory() calls!
+        sensors = fanhardware.list_hba_sensors()
+        check.case(len(sensors) == 1, "故障注入场景发现 1 张 HBA")
+        s0 = sensors[0]
+        s0.wait_refresh(timeout=2.0)
+        calls_after_trip = len(harness.ioctl_calls)
+        check.case(
+            calls_after_trip >= 1 and bool(s0.disabled_reason) and s0.current is None,
+            "ENODATA 首次探测后永久熔断并记录 disabled_reason",
+        )
+        for _ in range(10):
+            s0.temperature()
+            s0.wait_refresh(timeout=1.0)
+        for _ in range(10):
+            inv = fanhardware.list_temp_inventory()
+            check_row = next((r for r in inv if r["id"] == s0.id), None)
+            if check_row is None or check_row["role"] != "skipped":
+                raise AssertionError("expected tripped HBA to remain skipped in inventory")
+        # Even re-running list_hba_sensors() (refresh-hardware) must NOT clear breaker or re-probe
+        sensors_refreshed = fanhardware.list_hba_sensors()
+        sensors_refreshed[0].wait_refresh(timeout=1.0)
+        check.case(
+            len(harness.ioctl_calls) == calls_after_trip
+            and sensors_refreshed[0] is s0
+            and bool(sensors_refreshed[0].disabled_reason),
+            "ENODATA 熔断后 10 次 temperature() + 10 次 list_temp_inventory() + 刷新均为 0 次 ioctl",
+        )
+
+        # 2. Boot EAGAIN still registers HBA and recovers on next sample once cleared
+        fanhardware._reset_hba_registry(clear=True)
+        harness.devices[("/dev/mpt3ctl", 0)]["ioctl_error"] = BlockingIOError(
+            errno.EAGAIN, "is_driver_loading"
+        )
+        harness.devices[("/dev/mpt3ctl", 0)]["payload"] = build_io_unit_page7(
+            ioc_temp=54, ioc_unit=2
+        )
+        boot_sensors = fanhardware.list_hba_sensors()
+        check.case(len(boot_sensors) == 1, "启动期 EAGAIN 下 list_hba_sensors 仍注册 HBA")
+        bs = boot_sensors[0]
+        bs.wait_refresh(timeout=2.0)
+        check.case(
+            bs.current is None and bool(bs.last_error) and not bs.disabled_reason,
+            "启动期 EAGAIN 报告 None + last_error 且未触发永久熔断",
+        )
+        harness.devices[("/dev/mpt3ctl", 0)]["ioctl_error"] = None
+        bs._read_at = 0.0  # simulate backoff elapsed
+        recovered = sample_sync(bs)
+        check.case(
+            recovered == 54.0 and bs.last_error is None,
+            "EAGAIN 解除后同一单例在下次后台采样自动恢复（54.0 C）",
+        )
+
+        # 3. Slow ioctl (0.5s simulated block) does NOT block tick() or concurrent temperature()
+        entered = threading.Event()
+        release = threading.Event()
+        slow_calls = []
+        base_ioctl = harness.fake_ioctl
+
+        def blocking_ioctl(fd, req, cmd, mutate=True):
+            slow_calls.append(1)
+            entered.set()
+            release.wait(timeout=2.0)
+            time.sleep(0.5)
+            return base_ioctl(fd, req, cmd, mutate)
+
+        fanhardware.fcntl = FakeFcntl(blocking_ioctl)
+        harness.devices[("/dev/mpt3ctl", 0)]["payload"] = build_io_unit_page7(
+            ioc_temp=61, ioc_unit=2
+        )
+        etc_dir = os.path.join(tmpdir, "fault_etc")
+        os.makedirs(etc_dir, exist_ok=True)
+        cfg_path = os.path.join(etc_dir, "config.json")
+        ctrl = fancontrold.Controller(cfg_path, lambda _m: None)
+        ctrl.refresh_hardware()
+        ctrl.load_config()
+        hba_key = fanconfig.AUX_PREFIX + bs.id
+        raw_cfg = dict(ctrl.config)
+        raw_cfg["sources"] = {
+            "cpu": True, "hdd": False, "gpus": {}, "aux": {hba_key: True},
+            "hdd_devices": [],
+        }
+        raw_cfg["fail_safe_duty"] = 180
+        raw_cfg["fans"] = [{
+            "channel": 1,
+            "name": "MAIN",
+            "mode": "curve",
+            "source": ["cpu", hba_key],
+            "points": [[30, 20], [50, 50], [80, 100]],
+            "min_duty": 40,
+            "max_duty": 255,
+            "manual_duty": 128,
+        }]
+        ctrl.apply_config(raw_cfg)
+
+        # Force next refresh into the 0.5s blocking ioctl
+        bs._read_at = 0.0
+        t0 = time.monotonic()
+        ctrl.tick()
+        tick_elapsed = time.monotonic() - t0
+        entered.wait(timeout=1.0)
+        # Concurrent temperature() calls must return immediately and spawn NO duplicate worker
+        t1 = time.monotonic()
+        concurrent_vals = [bs.temperature() for _ in range(10)]
+        concurrent_elapsed = time.monotonic() - t1
+        check.case(
+            tick_elapsed < 0.2 and concurrent_elapsed < 0.2
+            and all(v == 54.0 for v in concurrent_vals)
+            and len(slow_calls) == 1,
+            "0.5s 慢 ioctl 不阻塞 tick()（%.3fs）或 10 次并发 temperature()（%.3fs）且仅 1 个后台线程"
+            % (tick_elapsed, concurrent_elapsed),
+        )
+        release.set()
+        bs.wait_refresh(timeout=3.0)
+        fanhardware.fcntl = FakeFcntl(harness.fake_ioctl)
+        check.case(
+            bs.temperature() == 61.0,
+            "慢 ioctl 结束后缓存刷新为新读数（61.0 C）",
+        )
+
+        # 4. Thermal fail-safe when an enabled bound HBA returns None while CPU is cool
+        bs._last_good = 61.0
+        bs._last_good_at = time.monotonic() - (bs.STALE_GRACE_SECONDS + 5.0)
+        bs.current = 61.0
+        bs._read_at = time.monotonic()  # prevent re-sample during assertion
+        cpu_temp[0] = 40.0  # curve duty for 40C = 35% of [40..255] = 115 (< fail_safe 180)
+        ctrl.tick()
+        st = ctrl.fan_state[1]
+        check.case(
+            st["degraded"] is True and ctrl.degraded is True
+            and st["temperature"] == 40.0 and st["duty"] == 180,
+            "启用中的 HBA 过宽限期变 None 时标 degraded=True 且强制不低于 fail_safe_duty（180）",
+        )
+
+        # When remaining CPU is hotter than fail_safe_duty (230 > 180), keep max(computed, fail_safe)
+        cpu_temp[0] = 80.0
+        ctrl.tick()
+        st_hot = ctrl.fan_state[1]
+        check.case(
+            st_hot["degraded"] is True and st_hot["duty"] == 255,
+            "degraded 时若剩余 CPU 曲线需求更高（255 > 180）则取 max 不降速",
+        )
+
+        # When HBA is switched off (enabled=False), None must NOT trigger degraded
+        raw_cfg_off = dict(raw_cfg)
+        raw_cfg_off["sources"] = dict(raw_cfg["sources"], aux={hba_key: False})
+        ctrl.apply_config(raw_cfg_off)
+        cpu_temp[0] = 40.0
+        ctrl.tick()
+        st_off = ctrl.fan_state[1]
+        check.case(
+            st_off["degraded"] is False and ctrl.degraded is False
+            and st_off["duty"] < 180,
+            "已禁用的 HBA 返回 None 时不误触发 degraded 失效保护",
+        )
+
+        # Re-enable and recover HBA -> degraded clears and hold is NOT latched at 180/255
+        ctrl.apply_config(raw_cfg)
+        bs._read_at = 0.0
+        sample_sync(bs)
+        cpu_temp[0] = 40.0
+        ctrl.tick()
+        st_rec = ctrl.fan_state[1]
+        check.case(
+            st_rec["degraded"] is False and ctrl.degraded is False
+            and st_rec["duty"] < 180,
+            "HBA 恢复后 degraded 解除且占空比平滑回到曲线值",
+        )
+
+        # 5. TCP --host security guard & Handler.timeout
+        check.case(
+            getattr(fancontrold.Handler, "timeout", None) == 15,
+            "fancontrold.Handler.timeout 已设置为 15 秒",
+        )
+        check.case(
+            fancontrold._is_loopback_host("127.0.0.1")
+            and fancontrold._is_loopback_host("::1")
+            and fancontrold._is_loopback_host("localhost")
+            and not fancontrold._is_loopback_host("0.0.0.0")
+            and not fancontrold._is_loopback_host("::")
+            and not fancontrold._is_loopback_host("192.0.2.1")
+            and not fancontrold._is_loopback_host("example.com"),
+            "_is_loopback_host 仅放行回环地址，拒绝 0.0.0.0/::/公网示例地址/域名",
+        )
+        # cmd_run must refuse non-loopback --host without --auth-token or --allow-remote-debug
+        args = fancontrold.build_parser().parse_args([
+            "run", "--host", "0.0.0.0", "--port", "0",
+            "--etc", etc_dir, "--var", os.path.join(tmpdir, "fault_var"),
+            "--ui", os.path.join(tmpdir, "fault_ui"),
+        ])
+        logs = []
+        rc = fancontrold.cmd_run(args, logs.append, fancontrold.resolve_paths(args))
+        check.case(
+            rc != 0 and any("refusing to bind" in msg for msg in logs),
+            "cmd_run 拒绝未配令牌且未显式 opt-in 的非回环 --host 0.0.0.0",
+        )
+        # authorise() must reject missing/wrong token and accept valid Bearer/X-NiuFan-Token
+        dummy_handler = object.__new__(fancontrold.Handler)
+        dummy_handler.server = type("S", (), {
+            "auth_token": "test-token-placeholder",
+            "bind_host": "0.0.0.0",
+            "allow_remote_debug": False,
+            "require_admin": True,
+            "controller": ctrl,
+        })()
+        dummy_handler.headers = {}
+        deny_empty = dummy_handler.authorise()
+        dummy_handler.headers = {"Authorization": "Bearer wrong-token"}
+        deny_wrong = dummy_handler.authorise()
+        dummy_handler.headers = {"Authorization": "Bearer test-token-placeholder"}
+        allow_bearer = dummy_handler.authorise()
+        dummy_handler.headers = {"X-NiuFan-Token": "test-token-placeholder"}
+        allow_hdr = dummy_handler.authorise()
+        check.case(
+            deny_empty is not None and deny_wrong is not None
+            and allow_bearer is None and allow_hdr is None,
+            "TCP 令牌鉴权拒绝空/错误令牌并接受合法 Bearer 与 X-NiuFan-Token",
+        )
+        # 6. Regression: reset_hba_circuit_breaker() during an in-flight slow refresh
+        #    must NOT leave _refresh_in_flight stuck True forever, must discard stale
+        #    pre-reset results (including ENODATA), and must allow subsequent refreshes.
+        fanhardware._reset_hba_registry(clear=True)
+        reset_entered = threading.Event()
+        reset_release = threading.Event()
+        stale_mode = [True]
+        reset_calls = []
+
+        def slow_reset_ioctl(fd, req, cmd, mutate=True):
+            reset_calls.append(1)
+            if stale_mode[0]:
+                reset_entered.set()
+                reset_release.wait(timeout=2.0)
+                raise OSError(errno.ENODATA, "pre-reset timeout")
+            return base_ioctl(fd, req, cmd, mutate)
+
+        fanhardware.fcntl = FakeFcntl(slow_reset_ioctl)
+        harness.devices[("/dev/mpt3ctl", 0)]["ioctl_error"] = None
+        harness.devices[("/dev/mpt3ctl", 0)]["payload"] = build_io_unit_page7(
+            ioc_temp=52, ioc_unit=2
+        )
+        rs = fanhardware.list_hba_sensors()[0]
+        check.case(reset_entered.wait(timeout=1.0), "慢采样线程已进入 ioctl")
+        fanhardware.reset_hba_circuit_breaker()
+        in_flight_before_release = rs._refresh_in_flight
+        # Calling temperature() while old worker is still exiting must NOT spawn a 2nd thread
+        rs.temperature()
+        calls_while_blocked = len(reset_calls)
+        stale_mode[0] = False
+        reset_release.set()
+        rs.wait_refresh(timeout=2.0)
+        after_reset_clear = (not rs._refresh_in_flight) and (rs._worker is None)
+        after_reset_not_tripped = rs.disabled_reason is None
+        t_after_reset = sample_sync(rs)
+        fanhardware.fcntl = FakeFcntl(harness.fake_ioctl)
+        check.case(
+            in_flight_before_release is True
+            and calls_while_blocked == 1
+            and after_reset_clear
+            and after_reset_not_tripped
+            and t_after_reset == 52.0,
+            "在途慢采样期间调用 reset_hba_circuit_breaker() 不卡死 _refresh_in_flight、丢弃旧代次 ENODATA 且后续刷新恢复（52.0 C）",
+        )
+    finally:
+        fanhardware._reset_hba_registry(clear=True)
         fanhardware.os.open = saved["open"]
         fanhardware.os.close = saved["close"]
         fanhardware.fcntl = saved["fcntl"]
@@ -1096,6 +1509,7 @@ def main():
         check_discovery(check, tmpdir)
         check_ioctl_protocol_and_caching(check)
         check_integration(check, tmpdir)
+        check_fault_injection_and_security(check, tmpdir)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
     return check.finish()
