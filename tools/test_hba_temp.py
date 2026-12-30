@@ -12,6 +12,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import os
+import random
 import shutil
 import struct
 import sys
@@ -263,23 +264,58 @@ def check_abi_and_parsing(check):
                "IOC 与 Board 温度均不存在时返回 None 并给出原因")
 
     # Out-of-range guards (low & high)
-    for bad_val, label in ((0, "0 C"), (4, "4 C"), (106, "106 C"), (65535, "0xFFFF")):
+    max_plausible = getattr(fanhardware, "MPT_MAX_PLAUSIBLE_C", 125.0)
+    for bad_val, label in ((0, "0 C"), (4, "4 C"),
+                           (int(max_plausible) + 1, "%d C" % (int(max_plausible) + 1)),
+                           (65535, "0xFFFF")):
         temp, err = fanhardware._parse_mpt_io_unit_page7(
             build_io_unit_page7(ioc_temp=bad_val, ioc_unit=2)
         )
         check.case(temp is None and bool(err),
                    "越界读数 %s 被合理性保护过滤" % label)
 
+    # High HBA temperatures above motherboard thermistor cutoff (105 C) up to
+    # MPT_MAX_PLAUSIBLE_C (125 C) must remain valid so fans do not slow down.
+    for hot_val in (106, 115, int(max_plausible)):
+        temp, err = fanhardware._parse_mpt_io_unit_page7(
+            build_io_unit_page7(ioc_temp=hot_val, ioc_unit=2)
+        )
+        check.case(temp == float(hot_val) and err is None,
+                   "HBA 高温读数 %d C 正常通过，不被 105 C 悬空热敏电阻上限误杀" % hot_val)
+
     # Boundary plausible values
     temp_lo, err_lo = fanhardware._parse_mpt_io_unit_page7(
         build_io_unit_page7(ioc_temp=5, ioc_unit=2)
     )
     temp_hi, err_hi = fanhardware._parse_mpt_io_unit_page7(
-        build_io_unit_page7(ioc_temp=int(fanhardware.AUX_MAX_PLAUSIBLE_C), ioc_unit=2)
+        build_io_unit_page7(ioc_temp=int(max_plausible), ioc_unit=2)
     )
-    check.case(temp_lo == 5.0 and err_lo is None
-               and temp_hi == fanhardware.AUX_MAX_PLAUSIBLE_C and err_hi is None,
-               "边界合理值（5 C 与 AUX_MAX_PLAUSIBLE_C）正常通过")
+    check.case(
+        hasattr(fanhardware, "MPT_MAX_PLAUSIBLE_C")
+        and fanhardware.MPT_MAX_PLAUSIBLE_C >= 120.0
+        and temp_lo == 5.0 and err_lo is None
+        and temp_hi == fanhardware.MPT_MAX_PLAUSIBLE_C and err_hi is None,
+        "边界合理值（5 C 与 MPT_MAX_PLAUSIBLE_C）正常通过",
+    )
+
+    # Invalid / out-of-range / unknown-unit IOC falls back to valid BoardTemperature
+    temp, err = fanhardware._parse_mpt_io_unit_page7(
+        build_io_unit_page7(ioc_temp=0, ioc_unit=2, board_temp=48, board_unit=2)
+    )
+    check.case(temp == 48.0 and err is None,
+               "IOC 报告摄氏 0 C 时自动回退到有效 BoardTemperature（48.0 C）")
+
+    temp, err = fanhardware._parse_mpt_io_unit_page7(
+        build_io_unit_page7(ioc_temp=200, ioc_unit=2, board_temp=122, board_unit=1)
+    )
+    check.case(temp == 50.0 and err is None,
+               "IOC 读数越界时自动回退到有效 BoardTemperature（122 F -> 50.0 C）")
+
+    temp, err = fanhardware._parse_mpt_io_unit_page7(
+        build_io_unit_page7(ioc_temp=55, ioc_unit=9, board_temp=49, board_unit=2)
+    )
+    check.case(temp == 49.0 and err is None,
+               "IOC 单位编码未知时自动回退到有效 BoardTemperature（49.0 C）")
 
     # Unknown unit & short payload
     temp, err = fanhardware._parse_mpt_io_unit_page7(
@@ -289,6 +325,39 @@ def check_abi_and_parsing(check):
 
     temp, err = fanhardware._parse_mpt_io_unit_page7(b"\x00" * 10)
     check.case(temp is None and bool(err), "过短的 Page 7 数据返回 None")
+
+    # Property / randomized invariant checks on IO Unit Page 7 parser
+    rng = random.Random(20261230)
+    parser_invariants_ok = True
+    for _ in range(200):
+        ioc_raw = rng.choice([0, 4, 5, 45, 106, 115, 125, 126, 200, 65535,
+                              rng.randint(0, 300)])
+        ioc_unit = rng.choice([0, 1, 2, 3, 9])
+        brd_raw = rng.choice([0, 4, 5, 48, 122, 125, 126, 260, 65535,
+                              rng.randint(0, 300)])
+        brd_unit = rng.choice([0, 1, 2, 3, 9])
+        val, err = fanhardware._parse_mpt_io_unit_page7(
+            build_io_unit_page7(ioc_temp=ioc_raw, ioc_unit=ioc_unit,
+                                board_temp=brd_raw, board_unit=brd_unit)
+        )
+        if (val is None) != bool(err):
+            parser_invariants_ok = False
+            break
+        expected_ioc = fanhardware._decode_mpt_temp(ioc_raw, ioc_unit)
+        expected_brd = fanhardware._decode_mpt_temp(brd_raw, brd_unit)
+        expected = expected_ioc if expected_ioc is not None else expected_brd
+        if val != expected:
+            parser_invariants_ok = False
+            break
+        if val is not None and not (
+            fanhardware.MPT_MIN_PLAUSIBLE_C <= val <= max_plausible
+        ):
+            parser_invariants_ok = False
+            break
+    check.case(
+        parser_invariants_ok,
+        "200 组随机 IO Unit Page 7 样本满足解析与回退不变量",
+    )
 
 
 def check_discovery(check, tmpdir):
@@ -350,6 +419,74 @@ def check_discovery(check, tmpdir):
         "无 board_name/version_product 时回退 PCI 标签",
     )
 
+    # Mixed mpt2sas + mpt3sas with same board_name (both unique_id=0)
+    mixed_dir = os.path.join(tmpdir, "mixed")
+    _make_host(mixed_dir, "host0", "mpt2sas", unique_id=0, board_name="OEM-SAS")
+    _make_host(mixed_dir, "host1", "mpt3sas", unique_id=0, board_name="OEM-SAS")
+    mixed = fanhardware._discover_hba_sensors(
+        os.path.join(mixed_dir, "scsi_host", "host*")
+    )
+    check.case(
+        len(mixed) == 2
+        and len({s.label for s in mixed}) == 2
+        and len({s.id for s in mixed}) == 2,
+        "混插 mpt2sas 与 mpt3sas 同型号且 unique_id 均为 0 时标签不重名（%s）"
+        % [s.label for s in mixed],
+    )
+
+    # Same driver with missing unique_id (both default to 0) and empty names
+    nodid_dir = os.path.join(tmpdir, "nodid")
+    _make_host(nodid_dir, "host0", "mpt3sas", unique_id=None)
+    _make_host(nodid_dir, "host1", "mpt3sas", unique_id=None)
+    saved_pci_label = fanhardware._pci_label
+    try:
+        fanhardware._pci_label = lambda _addr: None
+        nodid = fanhardware._discover_hba_sensors(
+            os.path.join(nodid_dir, "scsi_host", "host*")
+        )
+    finally:
+        fanhardware._pci_label = saved_pci_label
+    check.case(
+        len(nodid) == 2
+        and len({s.id for s in nodid}) == 2
+        and all(s.id.startswith("hba:") for s in nodid)
+        and len({s.label for s in nodid}) == 2
+        and all("#0 #0" not in s.label for s in nodid),
+        "同驱动缺失 unique_id 且无型号名时 ID 保持 hba: 前缀且标签唯一（%s / %s）"
+        % ([s.id for s in nodid], [s.label for s in nodid]),
+    )
+
+    # Randomized discovery topology invariant: IDs and labels always unique
+    rng = random.Random(20261230)
+    topo_ok = True
+    saved_pci_label = fanhardware._pci_label
+    try:
+        fanhardware._pci_label = lambda _addr: None
+        for trial in range(30):
+            tdir = os.path.join(tmpdir, "rand_topo_%d" % trial)
+            n_hosts = rng.randint(1, 5)
+            for idx in range(n_hosts):
+                drv = rng.choice(["mpt2sas", "mpt3sas"])
+                uid = rng.choice([None, 0, 1])
+                bname = rng.choice([None, "OEM-HBA", "Example HBA A"])
+                _make_host(tdir, "host%d" % idx, drv, unique_id=uid,
+                           board_name=bname)
+            found = fanhardware._discover_hba_sensors(
+                os.path.join(tdir, "scsi_host", "host*")
+            )
+            if (len(found) != n_hosts
+                    or len({s.id for s in found}) != n_hosts
+                    or len({s.label for s in found}) != n_hosts
+                    or not all(s.id.startswith("hba:") for s in found)):
+                topo_ok = False
+                break
+    finally:
+        fanhardware._pci_label = saved_pci_label
+    check.case(
+        topo_ok,
+        "30 组随机多卡拓扑均满足 ID（hba: 前缀）与显示标签全局唯一不变量",
+    )
+
 
 def check_ioctl_protocol_and_caching(check):
     harness = FakeMptHarness({
@@ -362,16 +499,19 @@ def check_ioctl_protocol_and_caching(check):
         }
     })
     now = [1000.0]
+    wall = [1700000000.0]
 
     saved_open = fanhardware.os.open
     saved_close = fanhardware.os.close
     saved_fcntl = fanhardware.fcntl
     saved_time = fanhardware.time.time
+    saved_monotonic = fanhardware.time.monotonic
     try:
         fanhardware.os.open = harness.fake_open
         fanhardware.os.close = harness.fake_close
         fanhardware.fcntl = FakeFcntl(harness.fake_ioctl)
-        fanhardware.time.time = lambda: now[0]
+        fanhardware.time.time = lambda: wall[0]
+        fanhardware.time.monotonic = lambda: now[0]
 
         sensor = fanhardware.MptHbaSensor(
             "hba:mpt3sas0:temp1", "/dev/mpt3ctl", "mpt3sas", 0, "阵列卡 Example HBA A"
@@ -411,7 +551,8 @@ def check_ioctl_protocol_and_caching(check):
         check.case(t2 == 57.0 and len(harness.ioctl_calls) == 2,
                    "10 秒缓存期内复用上次读数，不重复调用固件 ioctl")
 
-        # After CACHE_SECONDS: skips PAGE_HEADER, sends only PAGE_READ_CURRENT
+        # After CACHE_SECONDS (even if system wall clock stepped backwards by 1h)
+        wall[0] -= 3600.0
         now[0] += 6.0
         t3 = sensor.temperature()
         check.case(
@@ -419,7 +560,30 @@ def check_ioctl_protocol_and_caching(check):
             and harness.ioctl_calls[2]["action"] == 0x01
             and harness.ioctl_calls[2]["page_version"] == 5
             and harness.ioctl_calls[2]["page_length"] == 10,
-            "缓存过期后复用已缓存的 PAGE_HEADER，仅发一次 PAGE_READ_CURRENT（62.0 C）",
+            "缓存使用单调时钟，系统壁钟回拨 1 小时后过期仍正常刷新（62.0 C）",
+        )
+
+        # Slow ioctl taking 10s: cache window starts after completion, not before
+        now[0] += 11.0
+        harness.devices[("/dev/mpt3ctl", 0)]["payload"] = build_io_unit_page7(
+            ioc_temp=65, ioc_unit=2
+        )
+        base_ioctl = harness.fake_ioctl
+
+        def slow_ioctl(fd, req, cmd, mutate=True):
+            now[0] += 10.0
+            return base_ioctl(fd, req, cmd, mutate)
+
+        fanhardware.fcntl = FakeFcntl(slow_ioctl)
+        t_slow = sensor.temperature()
+        fanhardware.fcntl = FakeFcntl(harness.fake_ioctl)
+        calls_after_slow = len(harness.ioctl_calls)
+        now[0] += 5.0
+        t_slow_cached = sensor.temperature()
+        check.case(
+            t_slow == 65.0 and t_slow_cached == 65.0
+            and len(harness.ioctl_calls) == calls_after_slow,
+            "慢 ioctl 结束后缓存窗口从完成时刻起算，避免下一周期立刻重复阻塞",
         )
 
         # IOCStatus with LOG_INFO_AVAILABLE flag (0x8000) + success (0x0000) still works
@@ -501,6 +665,7 @@ def check_ioctl_protocol_and_caching(check):
         fanhardware.os.close = saved_close
         fanhardware.fcntl = saved_fcntl
         fanhardware.time.time = saved_time
+        fanhardware.time.monotonic = saved_monotonic
 
 
 def check_integration(check, tmpdir):
@@ -630,6 +795,29 @@ def check_integration(check, tmpdir):
         eff = ctrl._effective_temperature([hba_key])
         check.case(eff == 57.0,
                    "Controller._effective_temperature 能按阵列卡温度驱动曲线（57.0 C）")
+
+        # Multi-source binding: when HBA climbs to 110 C (> 105 C) while CPU is
+        # 40 C, effective temperature must follow the hot HBA (not drop to CPU).
+        harness.devices[("/dev/mpt3ctl", 0)]["payload"] = build_io_unit_page7(
+            ioc_temp=110, ioc_unit=2
+        )
+        for s in ctrl.aux:
+            if s.id == "hba:mpt3sas0:temp1":
+                s._read_at = None
+        ctrl._read_sources()
+        eff_hot = ctrl._effective_temperature(["cpu", hba_key])
+        check.case(
+            eff_hot == 110.0,
+            "多源联动下 HBA 升至 110 C 时有效温度跟踪 110.0 C 而非回落 CPU 40 C",
+        )
+        # Restore 57 C for remaining status/report assertions
+        harness.devices[("/dev/mpt3ctl", 0)]["payload"] = build_io_unit_page7(
+            ioc_temp=57, ioc_unit=2
+        )
+        for s in ctrl.aux:
+            if s.id == "hba:mpt3sas0:temp1":
+                s._read_at = None
+        ctrl._read_sources()
 
         status = ctrl.status()
         src_map = {item["key"]: item for item in status["source_list"]}

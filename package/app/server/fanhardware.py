@@ -1496,9 +1496,11 @@ _MPI2_TEMP_NOT_PRESENT = 0
 _MPI2_TEMP_FAHRENHEIT = 1
 _MPI2_TEMP_CELSIUS = 2
 
-#: Lower plausibility bound for HBA readings (0 C or sub-ambient values are
-#: unpopulated / disabled sensors rather than a real PCIe card).
+#: Plausibility bounds for HBA readings.  0 C or sub-ambient values indicate
+#: unpopulated / disabled sensors, while Broadcom / LSI ASICs can legitimately
+#: exceed the 105 C open-thermistor cutoff under heavy load (Tj_max is 115 C).
 MPT_MIN_PLAUSIBLE_C = 5.0
+MPT_MAX_PLAUSIBLE_C = 125.0
 
 #: Byte size of MPI2_CONFIG_REQUEST up to (excluding) PageBufferSGE (7 DWORDs).
 _MPI2_CONFIG_REQUEST_BYTES = 28
@@ -1562,9 +1564,22 @@ def _decode_mpt_temp(raw, unit):
         temp_c = round((float(raw) - 32.0) * 5.0 / 9.0, 1)
     else:
         return None
-    if MPT_MIN_PLAUSIBLE_C <= temp_c <= AUX_MAX_PLAUSIBLE_C:
+    if MPT_MIN_PLAUSIBLE_C <= temp_c <= MPT_MAX_PLAUSIBLE_C:
         return temp_c
     return None
+
+
+def _parse_mpt_temp_field(data, offset):
+    """Decode one ``(uint16 value, uint8 unit)`` sensor slot from Page 7."""
+    raw, unit = struct.unpack_from("<HB", data, offset)
+    if unit == _MPI2_TEMP_NOT_PRESENT:
+        return None, None
+    if unit not in (_MPI2_TEMP_FAHRENHEIT, _MPI2_TEMP_CELSIUS):
+        return None, "未知的温度单位编码（%d）" % unit
+    temp_c = _decode_mpt_temp(raw, unit)
+    if temp_c is None:
+        return None, "读数超出合理范围，按无效读数处理"
+    return temp_c, None
 
 
 def _parse_mpt_io_unit_page7(data):
@@ -1572,31 +1587,22 @@ def _parse_mpt_io_unit_page7(data):
 
     Returns ``(temp_c, error_reason)``.  ``IOCTemperature`` is a little-endian
     uint16 at offset 0x10 with its unit byte at 0x12 (0=not present, 1=F,
-    2=C); if the IOC sensor is absent, fall back to ``BoardTemperature`` at
-    0x14 / 0x16.
+    2=C); if the IOC reading is absent or invalid, fall back to
+    ``BoardTemperature`` at 0x14 / 0x16.
     """
     if not data or len(data) < 0x13:
         return None, "IO Unit Page 7 数据长度不足"
-    ioc_raw, ioc_unit = struct.unpack_from("<HB", data, 0x10)
-    if ioc_unit != _MPI2_TEMP_NOT_PRESENT:
-        if ioc_unit not in (_MPI2_TEMP_FAHRENHEIT, _MPI2_TEMP_CELSIUS):
-            return None, "未知的温度单位编码（%d）" % ioc_unit
-        temp_c = _decode_mpt_temp(ioc_raw, ioc_unit)
-        if temp_c is None:
-            return None, "读数超出合理范围，按无效读数处理"
+    temp_c, ioc_error = _parse_mpt_temp_field(data, 0x10)
+    if temp_c is not None:
         return temp_c, None
 
+    board_error = None
     if len(data) >= 0x17:
-        board_raw, board_unit = struct.unpack_from("<HB", data, 0x14)
-        if board_unit != _MPI2_TEMP_NOT_PRESENT:
-            if board_unit not in (_MPI2_TEMP_FAHRENHEIT, _MPI2_TEMP_CELSIUS):
-                return None, "未知的温度单位编码（%d）" % board_unit
-            temp_c = _decode_mpt_temp(board_raw, board_unit)
-            if temp_c is None:
-                return None, "读数超出合理范围，按无效读数处理"
+        temp_c, board_error = _parse_mpt_temp_field(data, 0x14)
+        if temp_c is not None:
             return temp_c, None
 
-    return None, "阵列卡未报告温度传感器"
+    return None, ioc_error or board_error or "阵列卡未报告温度传感器"
 
 
 def _mpt_config_request(fd, ioc_number, action, page_version=0,
@@ -1697,10 +1703,10 @@ class MptHbaSensor(AuxSensor):
             os.close(fd)
 
     def temperature(self):
-        now = time.time()
-        if self._read_at is not None and now - self._read_at < self.CACHE_SECONDS:
+        now = time.monotonic()
+        if (self._read_at is not None
+                and 0.0 <= now - self._read_at < self.CACHE_SECONDS):
             return self.current
-        self._read_at = now
         self.last_error = None
 
         try:
@@ -1710,15 +1716,18 @@ class MptHbaSensor(AuxSensor):
             self.last_error = "%s 无法打开（%s）" % (
                 self.ctl_device, exc.strerror or exc)
             self.current = None
+            self._read_at = time.monotonic()
             return None
 
         if payload is None:
             self.current = None
+            self._read_at = time.monotonic()
             return None
 
         value, reason = _parse_mpt_io_unit_page7(payload)
         self.last_error = reason
         self.current = value
+        self._read_at = time.monotonic()
         return value
 
 
@@ -1769,7 +1778,7 @@ def _discover_hba_sensors(scsi_host_glob=None):
     for driver, ioc_number, _idx, host_name, host_path, ctl_device in hosts:
         ident = "hba:%s%d:temp1" % (driver, ioc_number)
         if ident in seen:
-            ident = "mpt:%s:ioc" % host_name
+            ident = "hba:%s:%s:temp1" % (driver, host_name)
         seen.add(ident)
         label = _hba_label(host_path, driver, ioc_number)
         sensors.append(
@@ -1780,9 +1789,28 @@ def _discover_hba_sensors(scsi_host_glob=None):
     counts = {}
     for sensor in sensors:
         counts[sensor.label] = counts.get(sensor.label, 0) + 1
-    for sensor in sensors:
-        if counts[sensor.label] > 1:
-            sensor.label = "%s #%d" % (sensor.label, sensor.ioc_number)
+    dup_labels = {label for label, count in counts.items() if count > 1}
+    for label in dup_labels:
+        group = [sensor for sensor in sensors if sensor.label == label]
+        ioc_candidates = [
+            sensor.label if sensor.label.endswith("#%d" % sensor.ioc_number)
+            else "%s #%d" % (sensor.label, sensor.ioc_number)
+            for sensor in group
+        ]
+        if len(set(ioc_candidates)) == len(group):
+            for sensor, new_label in zip(group, ioc_candidates):
+                sensor.label = new_label
+            continue
+        driver_candidates = [
+            "%s (%s#%d)" % (sensor.label, sensor.driver, sensor.ioc_number)
+            for sensor in group
+        ]
+        if len(set(driver_candidates)) == len(group):
+            for sensor, new_label in zip(group, driver_candidates):
+                sensor.label = new_label
+            continue
+        for sensor in group:
+            sensor.label = "%s (%s)" % (sensor.label, sensor.host)
     return sensors
 
 
