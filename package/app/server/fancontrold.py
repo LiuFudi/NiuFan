@@ -96,6 +96,7 @@ class Controller:
 
     def __init__(self, config_path, log):
         self.config_path = config_path
+        self.ownership_path = None
         self.log = log
         self.lock = threading.RLock()
         self._op_lock = threading.RLock()
@@ -184,18 +185,28 @@ class Controller:
         self.driver_preference = preference
         return preference
 
-    def refresh_hardware(self, preference=None):
+    def _require_running(self):
+        if self.stop_event.is_set():
+            raise OSError("fan controller is stopping")
+
+    def refresh_hardware(self, preference=None, *, passive=False):
         """Re-scan hwmon; safe to call at any time."""
         with self._op_lock:
-            return self._refresh_hardware_locked(preference)
+            self._require_running()
+            # A rescan can replace the controller even with the same preference.
+            self._release_channels(self.original)
+            return self._refresh_hardware_locked(preference, passive)
 
-    def _refresh_hardware_locked(self, preference=None):
+    def _refresh_hardware_locked(self, preference, passive):
         preference = preference or self.driver_preference or "auto"
         self.driver_preference = preference
-        loaded = fanhardware.ensure_modules(self.log, preference)
-        if loaded:
-            self.log("loaded kernel module(s): %s" % ", ".join(loaded))
-        path, chip, profile = fanhardware.find_controller(preference)
+        if passive:
+            path, chip, profile = fanhardware.hwmon_controller()
+        else:
+            loaded = fanhardware.ensure_modules(self.log, preference)
+            if loaded:
+                self.log("loaded kernel module(s): %s" % ", ".join(loaded))
+            path, chip, profile = fanhardware.find_controller(preference)
         # Probe slow / ioctl-backed sensors outside self.lock so UI status
         # polls and the control loop are never blocked while scanning hardware.
         disks = fanhardware.list_disk_sensors()
@@ -257,6 +268,7 @@ class Controller:
             raise ValueError("unknown driver preference: %s" % preference)
 
         with self._op_lock:
+            self._require_running()
             config = fanconfig.load(self.config_path, None, None)
             if config is None:
                 config = copy.deepcopy(fanconfig.DEFAULT_CONFIG)
@@ -265,23 +277,13 @@ class Controller:
             config["probe"] = {"at": None, "results": []}
             for fan in config.get("fans") or []:
                 fan["calibration"] = None
-            fanconfig.save(self.config_path, config)
-
-            self.driver_preference = preference
             self.paused.set()
             try:
-                time.sleep(0.05)
-                with self.lock:
-                    applied_indices = sorted(self.applied)
-                for index in applied_indices:
-                    self._release(index)
+                self._release_channels(self.original)
+                fanconfig.save(self.config_path, config)
                 with self.lock:
                     self.probe_results = {}
-                    self.applied.clear()
-                    self.mode_at.clear()
-                    self.written.clear()
-                    self.duty_mismatch_at.clear()
-                    self.hold.clear()
+                    self._clear_outputs()
                 fanhardware.reset_hardware_identity()
                 self.refresh_hardware(preference=preference)
                 self.load_config()
@@ -446,36 +448,59 @@ class Controller:
                  % "; ".join(changes))
         return changes
 
+    def _clear_outputs(self):
+        # Original hardware snapshots outlive the cache of our most recent writes.
+        self.applied.clear()
+        self.mode_at.clear()
+        self.written.clear()
+        self.duty_mismatch_at.clear()
+        self.hold.clear()
+
     def apply_config(self, raw):
         """Validate, persist and immediately apply a new configuration."""
+        with self._op_lock:
+            self._require_running()
+            return self._apply_config_locked(raw)
+
+    def _apply_config_locked(self, raw):
         channels = list(self.channels.values())
         config = fanconfig.normalise(raw, channels, self.gpu_keys)
         self._migrate_disk_selection(config)
         fanconfig.save(self.config_path, config)
         with self.lock:
-            previously_managed = set(self.applied)
             managed = {fan["channel"] for fan in config["fans"]}
+            if self.config is None or self.config["sources"] != config["sources"]:
+                self.hdd_read_at = 0
             self.config = config
-            # force a rewrite on the next tick
-            self.applied.clear()
-            self.mode_at.clear()
-            self.written.clear()
-            self.duty_mismatch_at.clear()
-            self.hold.clear()
+            self._clear_outputs()
             self.fan_state = {
                 index: state
                 for index, state in self.fan_state.items()
                 if index in managed
             }
-            released = sorted(previously_managed - managed)
 
-        # A channel this app used to drive but no longer manages must be put
-        # back, otherwise it is stranded on the last duty we wrote to it.
-        for index in released:
-            self._release(index)
+        self._release_channels(self.original.keys() - managed)
 
         self.log("configuration updated (%d fan(s))" % len(config["fans"]))
         return config
+
+    def restore_auto(self):
+        with self._op_lock:
+            self._require_running()
+            config = dict(self.config or fanconfig.DEFAULT_CONFIG, enabled=False)
+            fanconfig.save(self.config_path, config)
+            with self.lock:
+                self.config = config
+                self._clear_outputs()
+            expected = {ch.index for ch in self.channels.values() if ch.controllable}
+            restored = fanhardware.restore_all_to_auto(self.log, self.channels.values())
+            for index in restored:
+                self.applied[index] = "auto"
+            self._forget_original(restored)
+            failed = (expected - set(restored)) | self.original.keys()
+            if failed:
+                raise OSError("could not restore fan(s) %s" % sorted(failed))
+            return restored
 
     # -- temperature sources ----------------------------------------------- #
 
@@ -484,51 +509,49 @@ class Controller:
             config = self.config or fanconfig.DEFAULT_CONFIG
             gpus = list(self.gpus)
             aux = list(self.aux)
+            channels = self.channels
+            readings = self.sources.copy()
         wanted = config["sources"]
-        now = time.time()
+        disks = None
+        now = time.monotonic()
 
         # CPU and GPU are read unconditionally, even when switched off: the UI
         # can then show "43C (not enabled)" rather than a bare dash, which is
         # the difference between "no sensor on this machine" and "you have not
         # turned it on".  The enabled flag only decides who may follow it.
         value, detail = fanhardware.read_cpu()
-        self.sources["cpu"] = {"temperature": value, "detail": detail}
+        readings["cpu"] = {"temperature": value, "detail": detail}
 
         for gpu in gpus:
             key = fanconfig.GPU_PREFIX + gpu.id
-            self.sources[key] = {
+            readings[key] = {
                 "temperature": gpu.temperature(),
                 "detail": gpu.label or gpu.id,
             }
 
         # Extra sensors are likewise read whether or not they are switched on.
         for sensor in aux:
-            entry = {
+            readings[fanconfig.AUX_PREFIX + sensor.id] = {
                 "temperature": sensor.temperature(),
                 "detail": sensor.label or sensor.id,
             }
-            if isinstance(sensor, fanhardware.MptHbaSensor):
-                if sensor.disabled_reason:
-                    entry["disabled_reason"] = sensor.disabled_reason
-                    entry["last_error"] = sensor.disabled_reason
-                elif sensor.last_error:
-                    entry["last_error"] = sensor.last_error
-            self.sources[fanconfig.AUX_PREFIX + sensor.id] = entry
 
         if not wanted.get("hdd"):
             # Disks are different: reading them can spin a sleeping drive up,
             # so a switched-off disk source is genuinely not polled.
-            self.sources["hdd"] = {"temperature": None, "detail": "未启用"}
-            return
-
-        # Disks change temperature slowly, so poll them far less often: this
-        # keeps SATA disks from being woken up every few seconds.
-        if force_disks or now - self.hdd_read_at >= config["hdd_interval"]:
-            self.hdd_read_at = now
+            readings["hdd"] = {"temperature": None, "detail": "未启用"}
+        elif force_disks or not self.hdd_read_at or now - self.hdd_read_at >= config["hdd_interval"]:
             selected = wanted.get("hdd_devices") or None
-            self.disks = fanhardware.list_disk_sensors()
-            value, detail = fanhardware.read_hdd(self.disks, selected)
-            self.sources["hdd"] = {"temperature": value, "detail": detail}
+            disks = fanhardware.list_disk_sensors()
+            value, detail = fanhardware.read_hdd(disks, selected)
+            readings["hdd"] = {"temperature": value, "detail": detail}
+
+        with self.lock:
+            if channels is self.channels and config is (self.config or fanconfig.DEFAULT_CONFIG):
+                self.sources = readings
+                if disks is not None:
+                    self.disks = disks
+                    self.hdd_read_at = now
 
     @staticmethod
     def _source_enabled(key, wanted, gpu_switches):
@@ -552,6 +575,17 @@ class Controller:
             config = self.config or fanconfig.DEFAULT_CONFIG
         wanted = config["sources"]
         gpu_switches = wanted.get("gpus") or {}
+
+        # The worker may have finished (or tripped) during a slow disk poll.
+        for sensor in aux:
+            if not isinstance(sensor, fanhardware.MptHbaSensor):
+                continue
+            sample = sensor.as_dict()
+            info = {"temperature": sample["temperature"], "detail": sensor.label or sensor.id}
+            for field in ("last_error", "disabled_reason"):
+                if field in sample:
+                    info[field] = sample[field]
+            readings[fanconfig.AUX_PREFIX + sensor.id] = info
 
         keys = (["cpu"] + [fanconfig.GPU_PREFIX + g.id for g in gpus] + ["hdd"]
                 + [fanconfig.AUX_PREFIX + s.id for s in aux])
@@ -598,7 +632,23 @@ class Controller:
 
     # -- control ----------------------------------------------------------- #
 
-    def _remember_original(self, channel):
+    def _record_ownership(self, indexes):
+        if not self.ownership_path:
+            return
+        if not indexes:
+            try:
+                os.unlink(self.ownership_path)
+            except FileNotFoundError:
+                pass
+            return
+        fanconfig.save(self.ownership_path, {
+            "chip": self.chip,
+            "driver": self.driver_preference,
+            "channels": sorted(indexes),
+            "boot": fanhardware.read_text("/proc/sys/kernel/random/boot_id"),
+        })
+
+    def _remember_original(self, channel, snapshot=None):
         """Snapshot a channel's BIOS state before the first write to it.
 
         Needed so that removing a fan from the configuration can put the
@@ -607,7 +657,16 @@ class Controller:
         """
         if channel.index in self.original:
             return
-        self.original[channel.index] = (channel.enable, channel.duty)
+        if snapshot is None:
+            snapshot = (channel.enable, channel.duty)
+        self._record_ownership(set(self.original) | {channel.index})
+        self.original[channel.index] = snapshot
+
+    def _forget_original(self, indexes):
+        # If persisting the release fails, keep the snapshots available for retry.
+        self._record_ownership(self.original.keys() - indexes)
+        for index in indexes:
+            self.original.pop(index, None)
 
     #: Re-assert manual mode this often.  Some boards (ASUS in particular) take
     #: the SuperIO back periodically, which silently drops the fan to the BIOS
@@ -667,7 +726,7 @@ class Controller:
             self.written[index] = duty
 
     def _apply_auto(self, channel):
-        if self.applied.get(channel.index) == "auto":
+        if not channel.controllable or self.applied.get(channel.index) == "auto":
             return
         self._remember_original(channel)
         if not channel.enable_supported:
@@ -687,30 +746,41 @@ class Controller:
         self.applied[channel.index] = "auto"
         self.written.pop(channel.index, None)
 
-    def _release(self, index):
-        """Hand one channel back to the state it had before this app ran."""
-        channel = self.channels.get(index)
-        if channel is None:
-            return
-        original = self.original.pop(index, None)
-        try:
-            detail = fanhardware.restore_channel(channel, original, self.log)
-            self.log("fan%d removed from config, restored to %s" % (index, detail))
-        except OSError as exc:
-            self.log("releasing fan%d failed: %s" % (index, exc))
+    def _release_channels(self, indexes):
+        """Try every snapshot, retaining failed ones for the next tick or stop."""
+        failed = []
+        for index in sorted(indexes):
+            try:
+                channel = self.channels.get(index)
+                if channel is None or not channel.controllable:
+                    raise OSError("channel unavailable")
+                detail = fanhardware.restore_channel(channel, self.original[index], self.log)
+                self.applied.pop(index, None)
+                self._forget_original({index})
+                self.log("fan%d restored to %s" % (index, detail))
+            except OSError as exc:
+                failed.append(index)
+                self.log("releasing fan%d failed: %s" % (index, exc))
+        if failed:
+            raise OSError("could not release fan(s) %s" % failed)
 
     def tick(self):
-        if self.paused.is_set():
-            return  # a probe currently owns the hardware
+        if self.paused.is_set() or self.stop_event.is_set():
+            return
         with self.lock:
             config = self.config
-            channels = dict(self.channels)
+            channels = self.channels
         if config is None:
             return
         self._read_sources()
-        if self.paused.is_set():
-            return  # a probe took ownership while sensors were being read
+        with self._op_lock:
+            if (self.paused.is_set() or self.stop_event.is_set()
+                    or self.config is not config or self.channels is not channels):
+                return
+            self._write_fans(config, channels)
+            self._release_channels(self.original.keys() - {f["channel"] for f in config["fans"]})
 
+    def _write_fans(self, config, channels):
         for fan in config["fans"]:
             channel = channels.get(fan["channel"])
             if channel is None:
@@ -794,13 +864,25 @@ class Controller:
         self.log("control loop started (interval=%ss, hysteresis=%sC)"
                  % (config["interval"], config["hysteresis"]))
         while not self.stop_event.is_set():
-            started = time.time()
+            started = time.monotonic()
             try:
                 self.tick()
             except Exception as exc:  # keep the loop alive no matter what
                 self.log("control loop error: %r" % (exc,))
             interval = (self.config or {}).get("interval", 3)
-            self.stop_event.wait(max(0.5, interval - (time.time() - started)))
+            # Maintain the cache independently of long PWM intervals, without
+            # blocking on the device or accepting samples beyond the grace period.
+            deadline = max(time.monotonic() + 0.5, started + interval)
+            while not self.stop_event.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                hbas = [s for s in self.aux if isinstance(s, fanhardware.MptHbaSensor)]
+                delay = min(remaining, fanhardware.MptHbaSensor.CACHE_SECONDS) if hbas else remaining
+                if self.stop_event.wait(delay) or delay == remaining:
+                    break
+                for sensor in hbas:
+                    sensor.temperature()
         self.log("control loop stopped")
 
     def start(self):
@@ -819,28 +901,13 @@ class Controller:
         if self.thread:
             self.thread.join(timeout=5)
 
-        managed = sorted(self.applied)
-        if not managed:
-            self.log("no channel was under control, nothing to restore")
-            fanhardware.close_active_controller()
-            return
-        restored = []
-        for index in managed:
-            channel = self.channels.get(index)
-            if channel is None:
-                continue
-            original = self.original.pop(index, None)
+        with self._op_lock:
             try:
-                detail = fanhardware.restore_channel(channel, original, self.log)
-                restored.append("%d (%s)" % (index, detail))
-            except OSError as exc:
-                self.log("restore fan%d failed: %s" % (index, exc))
-        self.applied.clear()
-        self.mode_at.clear()
-        self.written.clear()
-        self.duty_mismatch_at.clear()
-        self.log("handed channel(s) back: %s" % (", ".join(restored),))
-        fanhardware.close_active_controller()
+                self._release_channels(self.original)
+            except OSError:
+                pass  # The lifecycle script retries outstanding channels after exit.
+            self._clear_outputs()
+            fanhardware.close_active_controller()
 
     # -- first-run detection ----------------------------------------------- #
 
@@ -852,13 +919,23 @@ class Controller:
         never fight over the same PWM register.
         """
         with self._op_lock:
+            self._require_running()
             with self.lock:
                 channels = list(self.channels.values())
             if not channels:
                 return []
+            owned = set(self.original)
+
+            def before_write(channel, snapshot):
+                self._require_running()
+                self._remember_original(channel, snapshot)
+
+            def after_restore(channel):
+                if channel.index not in owned:
+                    self._forget_original({channel.index})
+
             self.paused.set()
             try:
-                time.sleep(0.3)  # let an in-flight tick finish and stay out
                 settle_label = ("%.1fs" % float(settle)) if settle is not None else "profile default"
                 self.log("probing %d header(s), %s each" % (len(channels), settle_label))
                 # ``settle`` is the spin-down wait; spinning up is quicker, so the
@@ -867,13 +944,10 @@ class Controller:
                 if settle:
                     kwargs["low_settle"] = float(settle)
                     kwargs["high_settle"] = max(1.2, float(settle) * 0.7)
-                results = fanhardware.probe_channels(channels, self.log, **kwargs)
+                results = fanhardware.probe_channels(
+                    channels, self.log, before_write=before_write,
+                    after_restore=after_restore, **kwargs)
                 with self.lock:
-                    self.applied.clear()
-                    self.mode_at.clear()
-                    self.written.clear()
-                    self.duty_mismatch_at.clear()
-                    self.hold.clear()
                     self.probe_results = {item["channel"]: item for item in results}
                 # Persist the whole result set, not just the channels the user goes
                 # on to manage: the detection table reads every header back, and a
@@ -881,6 +955,7 @@ class Controller:
                 self._store_probe(results)
                 return results
             finally:
+                self._clear_outputs()
                 self.paused.clear()
 
     def _store_probe(self, results):
@@ -1621,7 +1696,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 settle = 3.5
             settle = max(1.0, min(15.0, settle))
-            results = controller.probe(settle)
+            try:
+                results = controller.probe(settle)
+            except OSError as exc:
+                self._error(500, "cannot probe fans: %s" % exc)
+                return
             self._json({"ok": True, "results": results,
                         "hardware": controller.hardware_info()})
         elif path == "/api/setup":
@@ -1635,7 +1714,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._error(400, "channels must be integers")
                 return
             try:
-                config = controller.apply_setup(indexes)
+                with controller._op_lock:
+                    config = controller.apply_setup(indexes)
             except OSError as exc:
                 self._error(500, "cannot save config: %s" % exc)
                 return
@@ -1643,33 +1723,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/action":
             action = (payload or {}).get("action")
             if action == "restore-auto":
-                with controller._op_lock:
-                    controller.paused.set()
-                    try:
-                        time.sleep(0.05)
-                        restored = fanhardware.restore_all_to_auto(self.server.log)
-                        with controller.lock:
-                            controller.applied.clear()
-                            controller.mode_at.clear()
-                            controller.written.clear()
-                            controller.duty_mismatch_at.clear()
-                            controller.hold.clear()
-                    finally:
-                        controller.paused.clear()
+                try:
+                    restored = controller.restore_auto()
+                except OSError as exc:
+                    self._error(500, "cannot restore fans: %s" % exc)
+                    return
                 self._json({"ok": True, "restored": restored})
             elif action == "skip-setup":
-                with controller.lock:
-                    raw = copy.deepcopy(controller.config or {})
-                raw["setup_complete"] = True
                 try:
-                    controller.apply_config(raw)
+                    with controller._op_lock:
+                        controller.apply_config(dict(controller.config or {}, setup_complete=True))
                 except OSError as exc:
                     self._error(500, "cannot save config: %s" % exc)
                     return
                 self._json({"ok": True})
             elif action == "refresh-hardware":
-                controller.refresh_hardware()
-                controller.load_config()
+                try:
+                    with controller._op_lock:
+                        controller.refresh_hardware()
+                        controller.load_config()
+                except OSError as exc:
+                    self._error(500, "cannot refresh hardware: %s" % exc)
+                    return
                 self._json({"ok": True, "hardware": controller.hardware_info()})
             elif action == "reset-hba":
                 sensor_id = (payload or {}).get("id") or None
@@ -1770,17 +1845,49 @@ def cmd_init_config(args, log, paths):
 
 
 def cmd_restore(args, log, paths):
-    restored = fanhardware.restore_all_to_auto(log)
-    log("restored BIOS auto control on header(s): %s" % (restored,))
-    return 0
+    try:
+        if not getattr(args, "managed", False):
+            channels = fanhardware.fan_channels()
+            restored = fanhardware.restore_all_to_auto(log, channels)
+            log("restored automatic control or full speed on header(s): %s" % (restored,))
+            return int(set(restored) != {ch.index for ch in channels if ch.controllable})
+
+        record = os.path.join(paths["var"], "fan-ownership.json")
+        with open(record, "r") as handle:
+            saved = json.load(handle)
+        if saved.get("boot") != fanhardware.read_text("/proc/sys/kernel/random/boot_id"):
+            os.unlink(record)
+            return 0
+        expected = set(saved["channels"])
+        path, chip, profile = fanhardware.find_controller(saved["driver"])
+        if not path or not profile or chip != saved["chip"]:
+            log("cannot identify the previous fan controller")
+            return 1
+        channels = [ch for ch in fanhardware.fan_channels(profile, path) if ch.index in expected]
+        restored = fanhardware.restore_all_to_auto(log, channels)
+        remaining = expected - set(restored)
+        if remaining:
+            if restored:
+                saved["channels"] = sorted(remaining)
+                fanconfig.save(record, saved)
+            log("incomplete recovery, retaining failed channels: %s" % sorted(remaining))
+            return 1
+        os.unlink(record)
+        return 0
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        log("fan recovery failed: %s" % exc)
+        return 1
+    finally:
+        fanhardware.close_active_controller()
 
 
 def cmd_status(args, log, paths):
     controller = Controller(paths["config"], log)
     controller.load_driver_preference()
-    controller.refresh_hardware()
-    controller.load_config(create_if_missing=False)
-    controller.tick()
+    controller.refresh_hardware(passive=True)
+    controller.config = fanconfig.load(paths["config"], list(controller.channels.values()),
+                                       controller.gpu_keys)
+    controller._read_sources()
     json.dump(controller.status(), sys.stdout, ensure_ascii=False, indent=2)
     sys.stdout.write("\n")
     return 0
@@ -1813,10 +1920,10 @@ def cmd_run(args, log, paths):
         paths["diagnostics"], APP_NAME, VERSION, log, paths=paths)
 
     controller = Controller(paths["config"], log)
+    controller.ownership_path = os.path.join(paths["var"], "fan-ownership.json")
     controller.load_driver_preference()
     controller.refresh_hardware()
     controller.load_config()
-    controller.start()
 
     gateway_prefix = args.gateway_prefix
 
@@ -1866,6 +1973,7 @@ def cmd_run(args, log, paths):
     log("%s %s listening on %s (ui=%s)" % (APP_TITLE, VERSION, endpoint, ui_dir))
     http_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.5},
                                    name="http", daemon=True)
+    controller.start()
     http_thread.start()
 
     while not stopping.is_set():
@@ -1956,7 +2064,9 @@ def build_parser():
         "write a default configuration",
         (("--force", {"action": "store_true"}),),
     )
-    _add_command(sub, "restore", "hand every fan back to the BIOS")
+    _add_command(sub, "restore", "hand fans back to the BIOS", (
+        ("--managed", {"action": "store_true", "help": "recover only channels owned by this service"}),
+    ))
     _add_command(sub, "status", "print status as JSON")
     return parser
 
@@ -1979,6 +2089,10 @@ def main(argv=None):
         return handlers[args.command](args, log, paths)
     except KeyboardInterrupt:
         return 0
+    finally:
+        # Also covers init-config and startup failures before normal shutdown.
+        if fanhardware.hardware_identity() is not None:
+            fanhardware.close_active_controller()
 
 
 if __name__ == "__main__":

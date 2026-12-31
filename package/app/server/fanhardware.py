@@ -390,6 +390,9 @@ class RawControllerSource:
         self.identity = identity
         self.profile = profile
         self.backend = None
+        # Index, bank and data ports form one transaction, including status reads.
+        self._io_lock = threading.Lock()
+        self._closed = False
         self.last_error = None
         self.controllable = bool(
             identity.raw_kind in ("nct6775", "it87", "it8613")
@@ -401,6 +404,8 @@ class RawControllerSource:
                                   self.identity.config_port)
 
     def _open(self):
+        if self._closed:
+            raise OSError("fan controller has been closed")
         if self.backend is not None:
             return self.backend
         if not self.controllable:
@@ -414,33 +419,43 @@ class RawControllerSource:
         return self.backend
 
     def read_rpm(self, index):
-        return self._open().read_rpm(index)
+        with self._io_lock:
+            return None if self._closed else self._open().read_rpm(index)
 
     def read_duty(self, index):
-        return self._open().read_duty(index)
+        with self._io_lock:
+            return None if self._closed else self._open().read_duty(index)
 
     def read_enable(self, index):
-        return self._open().read_enable(index)
+        with self._io_lock:
+            return None if self._closed else self._open().read_enable(index)
 
     def read_mode(self, index):
-        return self._open().read_mode(index)
+        with self._io_lock:
+            return None if self._closed else self._open().read_mode(index)
 
     def read_temp_sel(self, index):
-        return self._open().read_temp_sel(index)
+        with self._io_lock:
+            return None if self._closed else self._open().read_temp_sel(index)
 
     def read_temp_sel_label(self, index):
-        return self._open().read_temp_sel_label(index)
+        with self._io_lock:
+            return None if self._closed else self._open().read_temp_sel_label(index)
 
     def write_duty(self, index, duty):
-        return self._open().write_duty(index, duty)
+        with self._io_lock:
+            return self._open().write_duty(index, duty)
 
     def write_enable(self, index, enable):
-        return self._open().write_enable(index, enable)
+        with self._io_lock:
+            return self._open().write_enable(index, enable)
 
     def close(self):
-        if self.backend is not None:
-            self.backend.close()
-            self.backend = None
+        with self._io_lock:
+            self._closed = True
+            if self.backend is not None:
+                self.backend.close()
+                self.backend = None
 
     def as_dict(self):
         return self.identity.to_dict()
@@ -867,10 +882,10 @@ def restore_channel(channel, snapshot=None, log=None):
     return "full speed (last resort)"
 
 
-def restore_all_to_auto(log=None):
+def restore_all_to_auto(log=None, channels=None):
     """Emergency sweep: hand every controllable header back to a safe state."""
     restored = []
-    for channel in fan_channels():
+    for channel in (fan_channels() if channels is None else channels):
         if not channel.controllable:
             continue
         try:
@@ -995,7 +1010,8 @@ PROBE_HIGH_DUTY = 255
 
 def probe_channels(channels, log=None, low_duty=PROBE_LOW_DUTY,
                    high_duty=PROBE_HIGH_DUTY, high_settle=2.5,
-                   low_settle=3.5, window=1.2):
+                   low_settle=3.5, window=1.2, before_write=None,
+                   after_restore=None):
     """Two-point calibration: measure RPM at full duty and at a low duty.
 
     A stopped fan reads 0 RPM whether or not one is plugged in, so passive
@@ -1042,6 +1058,8 @@ def probe_channels(channels, log=None, low_duty=PROBE_LOW_DUTY,
             "error": None,
         }
         if channel.controllable:
+            if before_write:
+                before_write(channel, snapshot)
             try:
                 # point 1: full speed, capturing whether each write is accepted
                 if channel.enable_supported:
@@ -1086,6 +1104,10 @@ def probe_channels(channels, log=None, low_duty=PROBE_LOW_DUTY,
                     if log:
                         log("fan%d: could not restore after probe: %s"
                             % (channel.index, exc))
+                    # Never leave a failed calibration at the low test duty.
+                    restore_channel(channel, None, log)
+                if after_restore:
+                    after_restore(channel)
 
         seen = [v for v in (entry["rpm_before"], entry["rpm_low"],
                             entry["rpm_high"]) if v is not None]
@@ -1216,7 +1238,7 @@ def read_cpu():
         if value:
             return value / 1000.0, "x86_pkg_temp (thermal zone)"
 
-    hwmon = find_controller()[0]
+    hwmon = hwmon_controller()[0]
     if isinstance(hwmon, str) and hwmon.startswith("/sys/"):
         for path in glob.glob(os.path.join(hwmon, "temp*_label")):
             if "peci agent 0" not in (read_text(path) or "").lower():
@@ -1500,9 +1522,8 @@ _MPI2_TEMP_NOT_PRESENT = 0
 _MPI2_TEMP_FAHRENHEIT = 1
 _MPI2_TEMP_CELSIUS = 2
 
-#: Plausibility bounds for HBA readings.  0 C or sub-ambient values indicate
-#: unpopulated / disabled sensors, while Broadcom / LSI ASICs can legitimately
-#: exceed the 105 C open-thermistor cutoff under heavy load (Tj_max is 115 C).
+#: Filter implausible samples separately from motherboard thermistors.
+#: These bounds are not the operating limits of the IOC or the board.
 MPT_MIN_PLAUSIBLE_C = 5.0
 MPT_MAX_PLAUSIBLE_C = 125.0
 
@@ -1744,7 +1765,7 @@ class MptHbaSensor(AuxSensor):
         AuxSensor.__init__(self, ident, ctl_device, driver, "other", label)
         self.ctl_device = ctl_device
         self.driver = driver
-        self.ioc_number = int(ioc_number)
+        self.ioc_number = int(ioc_number) if ioc_number is not None else None
         self.host = host
         self._ioc_key = (self.ctl_device, self.ioc_number)
         # Protects only fast in-memory state; never held across open/ioctl/close.
@@ -1764,6 +1785,10 @@ class MptHbaSensor(AuxSensor):
         self._gen = 0
 
     def _is_disabled_locked(self):
+        if self.ioc_number is None:
+            self.last_error = "多张阵列卡无法确定 unique_id，已停止采样以免读错设备"
+            self.current = None
+            return True
         if self.disabled_reason:
             self.current = None
             self.last_error = self.disabled_reason
@@ -1892,6 +1917,8 @@ class MptHbaSensor(AuxSensor):
         return self._retry_after
 
     def _apply_hard_failure_locked(self, done_at):
+        # A later busy reply must not revive a value invalidated by this failure.
+        self._last_good = self._last_good_at = self._page_header = None
         self._backoff_seconds_locked()
         self.current = None
         self._read_at = done_at
@@ -2021,7 +2048,7 @@ class MptHbaSensor(AuxSensor):
         """Return ``(temperature, error_reason)`` without probing hardware."""
         with self._lock:
             if self._is_disabled_locked():
-                return None, self.disabled_reason
+                return None, self.last_error
             value = self._cached_value_locked(time.monotonic())
             return value, (None if value is not None else self.last_error)
 
@@ -2043,6 +2070,7 @@ class MptHbaSensor(AuxSensor):
 
     def as_dict(self):
         with self._lock:
+            self._cached_value_locked(time.monotonic())
             data = AuxSensor.as_dict(self)
             if self.last_error:
                 data["last_error"] = self.last_error
@@ -2069,7 +2097,7 @@ def _hba_label(host_path, driver, ioc_number):
     if not name:
         name = _pci_label(_scsi_host_pci_address(host_path))
     if not name:
-        name = "%s#%d" % (driver, ioc_number)
+        name = driver if ioc_number is None else "%s#%d" % (driver, ioc_number)
     return "阵列卡 %s" % name
 
 
@@ -2095,6 +2123,7 @@ def _discover_hba_sensors(scsi_host_glob=None):
     if scsi_host_glob is None:
         scsi_host_glob = _SCSI_HOST_GLOB
     hosts = []
+    host_counts = {}
     for host_path in glob.glob(scsi_host_glob):
         driver = (read_text(os.path.join(host_path, "proc_name")) or "").strip()
         ctl_device = MPT_HBA_DEVICES.get(driver)
@@ -2104,28 +2133,28 @@ def _discover_hba_sensors(scsi_host_glob=None):
         match = _SCSI_HOST_INDEX.search(host_name)
         host_index = int(match.group(1)) if match else 0
         raw_unique_id = read_int(os.path.join(host_path, "unique_id"))
-        has_unique_id = raw_unique_id is not None
+        host_counts[driver] = host_counts.get(driver, 0) + 1
+        has_unique_id = raw_unique_id is not None and 0 <= raw_unique_id <= 0xffffffff
         ioc_number = raw_unique_id if has_unique_id else 0
         hosts.append((driver, ioc_number, host_index, host_name, host_path,
                       ctl_device, has_unique_id))
     hosts.sort()
 
     entries = []
-    seen = set()
     seen_registry_keys = set()
     for (driver, ioc_number, _idx, host_name, host_path, ctl_device,
          has_unique_id) in hosts:
-        registry_key = (
-            (ctl_device, ioc_number) if has_unique_id
-            else (ctl_device, ioc_number, host_name)
-        )
+        # IOC 0 is only a usable fallback when this driver has a single host.
+        if not has_unique_id and host_counts[driver] > 1:
+            ioc_number = None
+            registry_key = (ctl_device, None, host_name)
+            ident = "hba:%s:%s:temp1" % (driver, host_name)
+        else:
+            registry_key = (ctl_device, ioc_number)
+            ident = "hba:%s%d:temp1" % (driver, ioc_number)
         if registry_key in seen_registry_keys:
             continue
         seen_registry_keys.add(registry_key)
-        ident = "hba:%s%d:temp1" % (driver, ioc_number)
-        if ident in seen:
-            ident = "hba:%s:%s:temp1" % (driver, host_name)
-        seen.add(ident)
         label = _hba_label(host_path, driver, ioc_number)
         entries.append({
             "registry_key": registry_key,
@@ -2144,6 +2173,10 @@ def _discover_hba_sensors(scsi_host_glob=None):
     for label in dup_labels:
         group = [entry for entry in entries if entry["label"] == label]
         other_labels = {e["label"] for e in entries if e not in group}
+        if any(entry["ioc_number"] is None for entry in group):
+            for entry in group:
+                entry["label"] = "%s (%s)" % (entry["label"], entry["host"])
+            continue
         ioc_candidates = [
             entry["label"] if entry["label"].endswith("#%d" % entry["ioc_number"])
             else "%s #%d" % (entry["label"], entry["ioc_number"])
@@ -2228,7 +2261,7 @@ def list_aux_sensors():
     found = _list_hwmon_aux_entries()
     for sensor in list_hba_sensors():
         found.append((
-            AUX_KIND_ORDER.index(sensor.kind), sensor.chip, sensor.ioc_number,
+            AUX_KIND_ORDER.index(sensor.kind), sensor.chip, sensor.ioc_number or 0,
             sensor,
         ))
     found.sort(key=lambda entry: entry[:3])
@@ -2576,7 +2609,7 @@ def read_hdd(sensors=None, selected=None):
 def detect_other_controllers():
     """PWM-capable hwmon nodes that are neither the active controller nor
     something we should touch (GPU fans, disk bays, CPU drivers)."""
-    active = find_controller()[0]
+    active = hwmon_controller()[0]
     found = []
     for path, name in hwmon_nodes():
         if path == active or not has_pwm_attribute(path):

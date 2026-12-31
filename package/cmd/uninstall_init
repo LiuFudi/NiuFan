@@ -6,8 +6,7 @@
 # License version 3 or (at your option) any later version.
 # See the LICENSE file for the full text.
 # Called before the application is removed: stop the daemon while its files are
-# still present, which also hands every fan back to the BIOS.
+# still present. Keep the recovery files if the daemon cannot stop.
 set -u
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-"${SCRIPT_DIR}/main" stop >/dev/null 2>&1 || true
-exit 0
+exec "${SCRIPT_DIR}/main" stop

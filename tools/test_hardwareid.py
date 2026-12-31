@@ -846,4 +846,8 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    import tempfile
+    from unittest import mock
+    with tempfile.TemporaryDirectory() as root, mock.patch.object(
+            hardwareid.RawSuperIoController, "_default_lock_root", return_value=root):
+        sys.exit(main())

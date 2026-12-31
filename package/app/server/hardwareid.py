@@ -852,17 +852,10 @@ class RawSuperIoController:
 
     @staticmethod
     def _default_lock_root():
-        for env_key in ("TRIM_PKGVAR", "XDG_RUNTIME_DIR"):
-            val = (os.environ.get(env_key) or "").strip()
-            if val:
-                return val
-        uid = os.geteuid() if hasattr(os, "geteuid") else 0
-        if uid == 0 and os.path.isdir("/run"):
+        # The daemon and the standalone CLI must lock the same physical resource.
+        if os.path.isdir("/run"):
             return "/run/niufan"
-        home = (os.environ.get("HOME") or "").strip()
-        if home and home != "/" and os.path.isdir(home):
-            return os.path.join(home, ".cache", "niufan")
-        return os.path.join("/tmp", "niufan-%d" % uid)
+        return "/tmp/niufan"
 
     def _lock(self):
         if fcntl is None:
@@ -893,136 +886,58 @@ class RawSuperIoController:
                 self._lock_file = None
             raise PortAccessError("另一个硬件控制进程正在运行：%s" % exc) from exc
 
+    def _enter_config(self, io):
+        port = self.identity.config_port
+        if self.kind == "nct6775":
+            keys = (0x87, 0x87)
+        else:
+            keys = (0x87, 0x01, 0x55, 0xaa if port == 0x4e else 0x55)
+        for key in keys:
+            io.outb(port, key)
+
+    def _exit_config(self, io):
+        port = self.identity.config_port
+        if self.kind == "nct6775":
+            io.outb(port, 0xaa)
+        else:
+            io.outb(port, 0x02)
+            io.outb(port + 1, 0x02)
+
     def _open(self):
+        if self.kind not in ("nct6775", "it87", "it8613"):
+            raise PortAccessError("%s 没有内置直接寄存器后端" % self.identity.model)
         self._lock()
+        port = self.identity.config_port
         try:
-            if self.kind == "nct6775":
-                self._open_nct()
-            elif self.kind in ("it87", "it8613"):
-                self._open_it87()
-            else:
-                raise PortAccessError("%s 没有内置直接寄存器后端"
-                                      % self.identity.model)
-        except Exception:
-            if self._lock_file is not None:
+            with PortIO().open(port, 2) as config:
                 try:
-                    fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_UN)
-                    self._lock_file.close()
-                except OSError:
-                    pass
-                self._lock_file = None
+                    self._enter_config(config)
+                    config.outb(port, 0x07)
+                    # Save each original value before the first write that can change it.
+                    self._config["old_ldn"] = config.inb(port + 1)
+                    _select_ldn(config, port, 0x0b if self.kind == "nct6775" else self.IT_PME)
+                    config.outb(port, 0x30)
+                    enable = config.inb(port + 1)
+                    if self.kind == "nct6775" and self.identity.chip_id >= 0xc800:
+                        config.outb(port, 0x28)
+                        lock = config.inb(port + 1)
+                        if lock & 0x10:
+                            self._config["old_lock"] = lock
+                            config.outb(port, 0x28)
+                            config.outb(port + 1, lock & ~0x10)
+                    if not enable & 0x01:
+                        self._config["old_enable"] = enable
+                        config.outb(port, 0x30)
+                        config.outb(port + 1, enable | 0x01)
+                    base = _read_superio_word(config, port, 0x60) & 0xfff8
+                    if not base:
+                        raise PortAccessError("Super-I/O I/O 基址无效（0x0）")
+                finally:
+                    self._exit_config(config)
+            self.io = PortIO().open(base + 5, 2)
+        except BaseException:
+            self.close()
             raise
-
-    def _open_nct(self):
-        config = PortIO().open(self.identity.config_port, 2)
-        config_closed = False
-        base = None
-        try:
-            config.outb(self.identity.config_port, 0x87)
-            config.outb(self.identity.config_port, 0x87)
-            config.outb(self.identity.config_port, 0x07)
-            old_ldn = config.inb(self.identity.config_port + 1)
-            _select_ldn(config, self.identity.config_port, 0x0b)
-            config.outb(self.identity.config_port, 0x30)
-            old_enable = config.inb(self.identity.config_port + 1)
-            old_lock = None
-            if self.identity.chip_id >= 0xc800:
-                config.outb(self.identity.config_port, 0x28)
-                old_lock = config.inb(self.identity.config_port + 1)
-                if old_lock & 0x10:
-                    config.outb(self.identity.config_port, 0x28)
-                    config.outb(self.identity.config_port + 1,
-                                old_lock & ~0x10)
-            if not old_enable & 0x01:
-                config.outb(self.identity.config_port, 0x30)
-                config.outb(self.identity.config_port + 1, old_enable | 0x01)
-            base = _read_superio_word(config, self.identity.config_port, 0x60)
-            self._config = {
-                "config_port": self.identity.config_port,
-                "old_ldn": old_ldn,
-                "old_enable": old_enable,
-                "old_lock": old_lock,
-            }
-            if not (base & 0xfff8):
-                raise PortAccessError("Super-I/O I/O 基址无效（0x0）")
-        except Exception:
-            if not config_closed:
-                try:
-                    config.outb(self.identity.config_port, 0xaa)
-                except OSError:
-                    pass
-                config.close()
-                config_closed = True
-            if self._config:
-                self._close_nct()
-                self._config = {}
-            raise
-        finally:
-            if not config_closed:
-                config.outb(self.identity.config_port, 0xaa)
-                config.close()
-                config_closed = True
-        try:
-            self.io = PortIO().open((base & 0xfff8) + 5, 2)
-        except Exception:
-            self._close_nct()
-            raise
-        self._bank = None
-
-    def _open_it87(self):
-        config = PortIO().open(self.identity.config_port, 2)
-        config_closed = False
-        base = None
-        try:
-            config.outb(self.identity.config_port, 0x87)
-            config.outb(self.identity.config_port, 0x01)
-            config.outb(self.identity.config_port, 0x55)
-            config.outb(self.identity.config_port,
-                        0xaa if self.identity.config_port == 0x4e else 0x55)
-            config.outb(self.identity.config_port, 0x07)
-            old_ldn = config.inb(self.identity.config_port + 1)
-            _select_ldn(config, self.identity.config_port, self.IT_PME)
-            config.outb(self.identity.config_port, 0x30)
-            old_enable = config.inb(self.identity.config_port + 1)
-            if not old_enable & 0x01:
-                config.outb(self.identity.config_port, 0x30)
-                config.outb(self.identity.config_port + 1, old_enable | 0x01)
-            base = _read_superio_word(config, self.identity.config_port, 0x60)
-            self._config = {
-                "config_port": self.identity.config_port,
-                "old_ldn": old_ldn,
-                "old_enable": old_enable,
-            }
-            if not (base & 0xfff8):
-                raise PortAccessError("Super-I/O I/O 基址无效（0x0）")
-        except Exception:
-            if not config_closed:
-                try:
-                    config.outb(self.identity.config_port, 0x02)
-                    config.outb(self.identity.config_port + 1, 0x02)
-                except OSError:
-                    pass
-                config.close()
-                config_closed = True
-            if self._config:
-                self._close_it87()
-                self._config = {}
-            raise
-        finally:
-            if not config_closed:
-                config.outb(self.identity.config_port, 0x02)
-                config.outb(self.identity.config_port + 1, 0x02)
-                config.close()
-                config_closed = True
-        # The Super-I/O base points at the ISA register block; the
-        # Environmental Controller window starts at +5, matching it87.c's
-        # IT87_EC_OFFSET.
-        try:
-            self.io = PortIO().open((base & 0xfff8) + 5, 2)
-        except Exception:
-            self._close_it87()
-            raise
-        self._bank = None
 
     def _nct_set_bank(self, register):
         bank = (register >> 8) & 0xff
@@ -1167,59 +1082,34 @@ class RawSuperIoController:
         if self._closed:
             return
         self._closed = True
-        if self.io:
-            self.io.close()
-        if self.kind == "nct6775":
-            self._close_nct()
-        elif self.kind in ("it87", "it8613"):
-            self._close_it87()
-        if self._lock_file:
-            try:
-                fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_UN)
-                self._lock_file.close()
-            except OSError:
-                pass
-
-    def _close_nct(self):
-        state = self._config
-        if not state:
-            return
         try:
-            with PortIO().open(state["config_port"], 2) as config:
-                config.outb(state["config_port"], 0x87)
-                config.outb(state["config_port"], 0x87)
-                _select_ldn(config, state["config_port"], 0x0b)
-                if state.get("old_lock") is not None:
-                    config.outb(state["config_port"], 0x28)
-                    config.outb(state["config_port"] + 1, state["old_lock"])
-                config.outb(state["config_port"], 0x30)
-                config.outb(state["config_port"] + 1, state["old_enable"])
-                _select_ldn(config, state["config_port"], state["old_ldn"])
-        except (OSError, PortAccessError):
-            pass
+            if self.io:
+                try:
+                    self.io.close()
+                except OSError:
+                    pass
+            if self._config:
+                try:
+                    self._restore_config()
+                except OSError:
+                    pass  # Preserve the original open error even if the port is unavailable.
         finally:
-            try:
-                with PortIO().open(state["config_port"], 2) as config:
-                    config.outb(state["config_port"], 0xaa)
-            except (OSError, PortAccessError):
-                pass
+            if self._lock_file:
+                self._lock_file.close()
+                self._lock_file = None
 
-    def _close_it87(self):
-        state = self._config
-        if not state:
-            return
-        try:
-            with PortIO().open(state["config_port"], 2) as config:
-                config.outb(state["config_port"], 0x87)
-                config.outb(state["config_port"], 0x01)
-                config.outb(state["config_port"], 0x55)
-                config.outb(state["config_port"],
-                            0xaa if state["config_port"] == 0x4e else 0x55)
-                _select_ldn(config, state["config_port"], self.IT_PME)
-                config.outb(state["config_port"], 0x30)
-                config.outb(state["config_port"] + 1, state["old_enable"])
-                _select_ldn(config, state["config_port"], state["old_ldn"])
-                config.outb(state["config_port"], 0x02)
-                config.outb(state["config_port"] + 1, 0x02)
-        except (OSError, PortAccessError):
-            pass
+    def _restore_config(self):
+        port = self.identity.config_port
+        with PortIO().open(port, 2) as config:
+            try:
+                self._enter_config(config)
+                _select_ldn(config, port, 0x0b if self.kind == "nct6775" else self.IT_PME)
+                for key, register in (("old_enable", 0x30), ("old_lock", 0x28), ("old_ldn", 0x07)):
+                    if key in self._config:
+                        try:
+                            config.outb(port, register)
+                            config.outb(port + 1, self._config[key])
+                        except OSError:
+                            continue  # Still try to restore the remaining registers.
+            finally:
+                self._exit_config(config)

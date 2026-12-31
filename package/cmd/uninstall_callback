@@ -13,14 +13,10 @@ set -u
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APPDEST="${TRIM_APPDEST:-$(cd "$SCRIPT_DIR/.." && pwd)}"
-PKGETC="${TRIM_PKGETC:-${APPDEST}/etc}"
 PKGVAR="${TRIM_PKGVAR:-${APPDEST}/var}"
-PYTHON="$(command -v python3 || echo /usr/bin/python3)"
-DAEMON="${APPDEST}/server/fancontrold.py"
 
-# Last line of defence: never leave a fan stuck on a manual duty.
-if [ -x "$PYTHON" ] && [ -r "$DAEMON" ]; then
-    "$PYTHON" "$DAEMON" restore --appdest "$APPDEST" --etc "$PKGETC" >> "${PKGVAR}/uninstall.log" 2>&1 || true
+if [ -f "$PKGVAR/fan-ownership.json" ]; then
+    "${SCRIPT_DIR}/main" stop || exit 1
 fi
 
 rm -f "${APPDEST}/app.sock" "${PKGVAR}/app.pid" 2>/dev/null

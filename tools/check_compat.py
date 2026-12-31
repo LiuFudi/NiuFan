@@ -447,6 +447,10 @@ def check_upgrade_scripts(root):
                % (dangerous or "干净"))
     check.case("rm -f \"${APPDEST}/app.sock\" \"${PKGVAR}/app.pid\"" in uninstall,
                "卸载只清运行期残留（app.sock / app.pid）")
+    check.case('"${SCRIPT_DIR}/main" stop' in uninstall_init
+               and "|| true" not in uninstall_init
+               and '"$DAEMON" restore' not in uninstall,
+               "卸载只通过停服流程恢复接管过的通道，失败时中止")
     check.case("User data (TRIM_PKGETC/TRIM_PKGVAR) is deliberately preserved"
                in uninstall, "卸载脚本写明保留用户数据")
     check.case("cp -f \"${PKGETC}/config.json\" \"${PKGVAR}/config.backup.json\""

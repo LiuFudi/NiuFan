@@ -235,9 +235,7 @@ def normalise(config, channels=None, gpu_keys=None):
                 else list(gpu_keys)
             for key in gpu_keys:
                 gpus[key] = bool(legacy_on and key in wanted)
-        if gpu_keys is not None:
-            # drop entries for GPUs that are no longer present
-            gpus = {k: v for k, v in gpus.items() if k in gpu_keys}
+        # Keep enabled bindings across a failed rescan so missing GPUs fail safe.
         cfg["sources"]["gpus"] = gpus
 
         # Extra sensors (motherboard, DIMMs, ACPI zones, ...): one switch each,

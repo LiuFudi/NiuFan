@@ -50,7 +50,7 @@ essentials: **temperature sources + control curves + persisted configuration**.
 | 🔀 **Max-of-many** | A fan can bind several sources and follows the hottest one |
 | 🐢 **Hysteresis** | The fan only slows down after the temperature drops far enough, avoiding constant ramping |
 | 💾 **Disk friendly** | Disks are polled on their own (longer) interval to avoid waking sleeping drives; the `smartctl` path uses `-n standby` and never spins a disk up |
-| 🛡️ **Fail-safe** | If every source fails, the fan goes to a configurable safe duty and the UI warns you |
+| 🛡️ **Fail-safe** | If any enabled source bound to a fan fails, the curve uses the configured safe duty as a floor and the UI warns you |
 | ↩️ **Hands back safely** | Stopping or uninstalling returns the fans to the BIOS; removing a fan from the config restores that header to its pre-takeover state |
 | 🪶 **Zero dependencies** | Backend is pure Python 3 standard library, frontend is plain JS with no build step — no nodejs / python312 runtime app required |
 
@@ -256,7 +256,7 @@ written atomically. Hand edits are normalised on the next save.
   "interval": 3,            // control period, seconds
   "hdd_interval": 60,       // disk poll interval, seconds (raise it to wake disks less)
   "hysteresis": 3,          // °C
-  "fail_safe_duty": 255,    // duty used when every source fails
+  "fail_safe_duty": 255,    // minimum duty when any enabled bound source fails
   "sources": {
     "cpu": true,
     "gpu": false,
@@ -294,6 +294,8 @@ A small JSON API over a Unix socket, authenticated and proxied by the fnOS gatew
 | POST | `/api/config` | validate → persist atomically → apply |
 | POST | `/api/action` | `{"action":"restore-auto"}` / `{"action":"refresh-hardware"}` |
 
+Broadcom / LSI HBA readings appear under extra temperature sources. The controller uses the IOC temperature first and falls back to board temperature. If multiple cards share a driver, a host without a reliable `unique_id` is unavailable. A busy device may reuse a good sample for up to 60 seconds. A hard error invalidates that sample. Returning control to the BIOS disables the control loop until you turn it back on.
+
 The daemon also has standalone subcommands for troubleshooting (all need root):
 
 ```bash
@@ -307,10 +309,10 @@ python3 package/app/server/fancontrold.py run --host 127.0.0.1 --port 8099   # l
 
 | Situation | Behaviour |
 |---|---|
-| Stop / uninstall | Before exiting, the daemon writes `pwmN_enable=5` (BIOS auto) to the channels it **actually drove**; headers it never managed are left untouched |
-| Daemon killed hard | `cmd/main` runs a blanket restore when it had to `kill -9` |
+| Stop / uninstall | Normal shutdown restores the original state of the headers the daemon managed and leaves other headers untouched |
+| Daemon killed hard | After confirming the daemon has exited, stop or restart restores automatic mode or full speed only for headers recorded during this boot |
 | Fan removed from config | That header is restored to its **recorded pre-takeover state** (enable + duty) |
-| All sources fail | Fan goes to `fail_safe_duty` (full speed by default) and the UI warns |
+| An enabled bound source fails | Curve duty stays at or above `fail_safe_duty` (full speed by default) and the UI warns |
 | Non-administrator | The server checks the gateway's `X-Trim-Isadmin` header and returns `403` unless it is true (fail-closed) |
 | Other local accounts | The app socket is `0600 root:root` — the gateway cannot be bypassed; access control stays with fnOS login |
 | Path traversal | Static file serving validates the resolved path stays inside the UI directory |

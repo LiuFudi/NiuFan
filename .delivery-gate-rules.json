@@ -1,0 +1,51 @@
+{
+  "schema": "delivery-gate.variant-rules.v1",
+  "rules": [
+    {
+      "id": "NIUFAN_WRITE_CACHE_IS_NOT_OWNERSHIP",
+      "severity": "P1",
+      "extensions": [".py"],
+      "pattern": "(?:managed|applied_indices)\\s*=\\s*(?:set|sorted)\\(self\\.applied\\)",
+      "message": "Write cache can be empty while a fan is still owned.",
+      "fix_hint": "Use the original snapshots for release and shutdown."
+    },
+    {
+      "id": "NIUFAN_GPU_LOSS",
+      "severity": "P1",
+      "extensions": [".py"],
+      "pattern": "gpus\\s*=\\s*\\{.*for .* in gpus\\.items\\(\\) if .* in gpu_keys",
+      "message": "A missing GPU must not lose its enabled binding.",
+      "fix_hint": "Retain configured GPU switches across discovery failures."
+    },
+    {
+      "id": "NIUFAN_FORGET_BEFORE_PERSIST",
+      "severity": "P2",
+      "extensions": [".py"],
+      "pattern": "self\\.original\\.pop\\([^,)]+\\)",
+      "message": "A journal write failure must leave the original snapshot available for retry.",
+      "fix_hint": "Release snapshots through _forget_original."
+    },
+    {
+      "id": "NIUFAN_DISABLED_HBA_REASON",
+      "severity": "P2",
+      "extensions": [".py"],
+      "pattern": "return None, self\\.disabled_reason\\s*$",
+      "message": "An ambiguous IOC has a last_error without a disabled_reason.",
+      "fix_hint": "Use the reason set by _is_disabled_locked."
+    },
+    {
+      "id": "NIUFAN_LIFECYCLE_RESTORE",
+      "severity": "P1",
+      "pattern": "\"\\$DAEMON\" restore\\s+--appdest",
+      "message": "A blanket restore changes unowned fans.",
+      "fix_hint": "Wait for daemon exit and use restore --managed."
+    },
+    {
+      "id": "NIUFAN_NAS_VOLUME",
+      "severity": "P1",
+      "pattern": "(?<![A-Za-z0-9_])/vol[0-9]+/",
+      "message": "Local NAS volume paths disclose private directory names.",
+      "fix_hint": "Pass source directories through an argument or environment variable, without a machine-specific fallback."
+    }
+  ]
+}

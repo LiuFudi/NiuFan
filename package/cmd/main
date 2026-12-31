@@ -43,10 +43,11 @@ log_msg() {
 # instead.
 check_process() {
     local pid="${1:-}"
-    [ -n "$pid" ] || return 1
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
     kill -0 "$pid" 2>/dev/null || return 1
     [ -r "/proc/$pid/cmdline" ] || return 1
-    tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qF "$DAEMON"
+    tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null |
+        awk -v daemon="$DAEMON" 'prev == daemon && $0 == "run" {found=1} {prev=$0} END {exit !found}'
 }
 
 # Any daemon process still alive, whether or not the PID file knows about it.
@@ -76,20 +77,19 @@ status() {
     [ -S "$SOCKET" ]
 }
 
+lock_lifecycle() {
+    # Share one lock across start/stop callbacks, but never with the daemon.
+    exec 9>>"$PKGVAR/lifecycle.lock" || return 1
+    "$PYTHON" -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
+}
+
 start_process() {
     if status; then
         log_msg "already running (pid $(running_pid))"
         return 0
     fi
 
-    # Never start a second daemon on top of a leftover one.  running_pid() only
-    # knows about the tracked PID, so sweep by command line as well.
-    local stray
-    for stray in $(leftover_pids); do
-        log_msg "stopping leftover daemon pid $stray before starting"
-        kill -TERM "$stray" 2>/dev/null
-    done
-    sleep 1
+    stop_process || return 1
 
     if [ ! -r "$DAEMON" ]; then
         log_msg "ERROR: daemon not found at $DAEMON"
@@ -118,103 +118,92 @@ start_process() {
         --socket "$SOCKET" \
         --ui "${APPDEST}/ui" \
         --require-admin \
-        >> "$LOG_FILE" 2>&1 &
+        9>&- >> "$LOG_FILE" 2>&1 &
     local pid=$!
-    printf '%s' "$pid" > "$PID_FILE"
+    if ! printf '%s' "$pid" > "$PID_FILE"; then
+        log_msg "ERROR: cannot write PID file"
+        # This is our own just-launched child, possibly still executing nohup.
+        kill -TERM "$pid" 2>/dev/null || true
+        stop_process || return 1
+        return 1
+    fi
     log_msg "pid = $pid"
 
     local count=0
     while [ "$count" -lt 15 ]; do
-        if ! check_process "$pid"; then
+        # nohup may not have exec'd the interpreter on the first iteration.
+        if ! kill -0 "$pid" 2>/dev/null || { [ "$count" -gt 0 ] && ! check_process "$pid"; }; then
             log_msg "ERROR: daemon exited during startup"
-            rm -f "$PID_FILE"
+            stop_process || return 1
             return 1
         fi
         [ -S "$SOCKET" ] && break
         sleep 1
         count=$((count + 1))
     done
-    if [ ! -S "$SOCKET" ]; then
+    if [ ! -S "$SOCKET" ] || ! check_process "$pid"; then
         log_msg "ERROR: daemon did not create socket $SOCKET within 15s"
+        stop_process || return 1
         return 1
     fi
     log_msg "started (socket=$SOCKET)"
     return 0
 }
 
-stop_process() {
-    local pid
-    if ! pid="$(running_pid)"; then
-        # Only sweep/restore if a stray daemon process was actually alive.
-        local strays
-        strays="$(leftover_pids)"
-        if [ -n "$strays" ]; then
-            local stray
-            for stray in $strays; do
-                kill -TERM "$stray" 2>/dev/null || true
-            done
-            sleep 1
-            restore_bios
-        fi
-        rm -f "$SOCKET" 2>/dev/null
-        return 0
-    fi
-
+stop_pid() {
+    local pid="$1" count=0
+    check_process "$pid" || return 0
     log_msg "stopping pid $pid"
-    kill -TERM "$pid" 2>/dev/null
-
-    local count=0
+    kill -TERM "$pid" 2>/dev/null || true
     while check_process "$pid" && [ "$count" -lt 15 ]; do
         sleep 1
         count=$((count + 1))
     done
-
-    local forced=0
     if check_process "$pid"; then
         log_msg "forcing kill of pid $pid"
-        kill -KILL "$pid" 2>/dev/null
+        kill -KILL "$pid" 2>/dev/null || true
         sleep 1
-        forced=1
     fi
+    if check_process "$pid"; then
+        log_msg "ERROR: pid $pid has not exited; deferring recovery"
+        return 1
+    fi
+    return 0
+}
 
-    rm -f "$PID_FILE"
-    rm -f "$SOCKET" 2>/dev/null
-
-    # Sweep anything the PID file did not know about.
-    local stray
+stop_process() {
+    local pid stray
+    if pid="$(running_pid)"; then
+        stop_pid "$pid" || return 1
+    fi
     for stray in $(leftover_pids); do
-        log_msg "stopping untracked daemon pid $stray"
-        kill -TERM "$stray" 2>/dev/null
+        stop_pid "$stray" || return 1
     done
-
-    if [ "$forced" -eq 1 ]; then
-        # The daemon got no chance to tidy up, so fall back to handing every
-        # header back to the BIOS.
-        log_msg "daemon had to be killed, running fallback restore"
-        restore_bios
-    else
-        # On a clean exit the daemon already restored exactly the channels it
-        # was driving.  Do NOT blanket-restore here: that would rewrite headers
-        # the app never managed (e.g. a BIOS-manual header) on every stop.
-        log_msg "daemon exited cleanly; it restored the channels it managed"
+    # Recovery evidence survives both a stale PID check and an unclean exit.
+    if [ -f "$PKGVAR/fan-ownership.json" ]; then
+        restore_bios || return 1
     fi
+    rm -f "$PID_FILE" "$SOCKET"
     log_msg "stopped"
     return 0
 }
 
 restore_bios() {
-    if [ -r "$DAEMON" ] && [ -x "$PYTHON" ]; then
-        "$PYTHON" "$DAEMON" restore --appdest "$APPDEST" --etc "$PKGETC" >> "$LOG_FILE" 2>&1
-        log_msg "restore exit=$?"
+    if ! "$PYTHON" "$DAEMON" restore --managed --appdest "$APPDEST" \
+            --etc "$PKGETC" --var "$PKGVAR" >> "$LOG_FILE" 2>&1; then
+        log_msg "ERROR: unable to restore previously managed channels"
+        return 1
     fi
 }
 
 case "${1:-}" in
 start)
+    lock_lifecycle || exit 1
     start_process || exit 1
     exit 0
     ;;
 stop)
+    lock_lifecycle || exit 1
     stop_process || exit 1
     exit 0
     ;;

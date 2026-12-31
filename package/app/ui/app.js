@@ -572,7 +572,7 @@ function renderSettings() {
     { key: 'interval', label: '控制周期（秒）', min: 1, max: 60, hint: '每次读取温度并调整风扇的间隔' },
     { key: 'hdd_interval', label: '硬盘温度读取间隔（秒）', min: 10, max: 3600, hint: '间隔越长越不容易唤醒休眠硬盘' },
     { key: 'hysteresis', label: '温度迟滞（°C）', min: 0, max: 20, hint: '降温超过该幅度才允许风扇降速，避免反复变速' },
-    { key: 'fail_safe_duty', label: '失效保护转速', min: 0, max: 255, hint: '所有温度源都不可用时使用', duty: true }
+    { key: 'fail_safe_duty', label: '失效保护转速', min: 0, max: 255, hint: '任一已启用的绑定温度源失效时，转速不低于此值', duty: true }
   ];
   box.innerHTML = fields.map((f) => {
     const value = cfg[f.key];
@@ -784,9 +784,13 @@ $('#btn-restore').addEventListener('click', async () => {
   if (!window.confirm('立即让主板 BIOS 接管所有风扇？')) return;
   try {
     await api('action', { method: 'POST', body: JSON.stringify({ action: 'restore-auto' }) });
+    cfg.enabled = false;
+    $('#master').checked = false;
     await refresh();
-    toast('所有风扇已交还 BIOS');
+    toast('已暂停调速，已恢复自动模式或回退全速');
   } catch (err) {
+    await refresh();
+    if (status) cfg.enabled = $('#master').checked = !!status.enabled;
     toast(err.message, true);
   }
 });
