@@ -98,6 +98,7 @@ class Controller:
         self.config_path = config_path
         self.log = log
         self.lock = threading.RLock()
+        self._op_lock = threading.RLock()
         self.stop_event = threading.Event()
         self.thread = None
 
@@ -185,6 +186,10 @@ class Controller:
 
     def refresh_hardware(self, preference=None):
         """Re-scan hwmon; safe to call at any time."""
+        with self._op_lock:
+            return self._refresh_hardware_locked(preference)
+
+    def _refresh_hardware_locked(self, preference=None):
         preference = preference or self.driver_preference or "auto"
         self.driver_preference = preference
         loaded = fanhardware.ensure_modules(self.log, preference)
@@ -251,30 +256,39 @@ class Controller:
         if preference not in ("fnos", "software"):
             raise ValueError("unknown driver preference: %s" % preference)
 
-        config = fanconfig.load(self.config_path, None, None)
-        if config is None:
-            config = copy.deepcopy(fanconfig.DEFAULT_CONFIG)
-        config["driver_preference"] = preference
-        config["setup_complete"] = False
-        config["probe"] = {"at": None, "results": []}
-        for fan in config.get("fans") or []:
-            fan["calibration"] = None
-        fanconfig.save(self.config_path, config)
+        with self._op_lock:
+            config = fanconfig.load(self.config_path, None, None)
+            if config is None:
+                config = copy.deepcopy(fanconfig.DEFAULT_CONFIG)
+            config["driver_preference"] = preference
+            config["setup_complete"] = False
+            config["probe"] = {"at": None, "results": []}
+            for fan in config.get("fans") or []:
+                fan["calibration"] = None
+            fanconfig.save(self.config_path, config)
 
-        self.driver_preference = preference
-        for index in sorted(list(self.applied)):
-            self._release(index)
-        self.probe_results = {}
-        self.applied.clear()
-        self.mode_at.clear()
-        self.written.clear()
-        self.duty_mismatch_at.clear()
-        self.hold.clear()
-        fanhardware.reset_hardware_identity()
-        self.refresh_hardware(preference=preference)
-        self.load_config()
-        self.log("driver mode preference set to %s" % preference)
-        return preference
+            self.driver_preference = preference
+            self.paused.set()
+            try:
+                time.sleep(0.05)
+                with self.lock:
+                    applied_indices = sorted(self.applied)
+                for index in applied_indices:
+                    self._release(index)
+                with self.lock:
+                    self.probe_results = {}
+                    self.applied.clear()
+                    self.mode_at.clear()
+                    self.written.clear()
+                    self.duty_mismatch_at.clear()
+                    self.hold.clear()
+                fanhardware.reset_hardware_identity()
+                self.refresh_hardware(preference=preference)
+                self.load_config()
+            finally:
+                self.paused.clear()
+            self.log("driver mode preference set to %s" % preference)
+            return preference
 
     # -- config ------------------------------------------------------------ #
 
@@ -837,35 +851,37 @@ class Controller:
         it was, and the control loop is blocked for the duration so the two
         never fight over the same PWM register.
         """
-        with self.lock:
-            channels = list(self.channels.values())
-        if not channels:
-            return []
-        self.paused.set()
-        try:
-            time.sleep(0.3)  # let an in-flight tick finish and stay out
-            self.log("probing %d header(s), %.1fs each" % (len(channels), settle))
-            # ``settle`` is the spin-down wait; spinning up is quicker, so the
-            # high point gets a proportionally shorter one.
-            kwargs = {}
-            if settle:
-                kwargs["low_settle"] = float(settle)
-                kwargs["high_settle"] = max(1.2, float(settle) * 0.7)
-            results = fanhardware.probe_channels(channels, self.log, **kwargs)
+        with self._op_lock:
             with self.lock:
-                self.applied.clear()
-                self.mode_at.clear()
-                self.written.clear()
-                self.duty_mismatch_at.clear()
-                self.hold.clear()
-                self.probe_results = {item["channel"]: item for item in results}
-            # Persist the whole result set, not just the channels the user goes
-            # on to manage: the detection table reads every header back, and a
-            # calibration should not evaporate because a header was left unticked.
-            self._store_probe(results)
-            return results
-        finally:
-            self.paused.clear()
+                channels = list(self.channels.values())
+            if not channels:
+                return []
+            self.paused.set()
+            try:
+                time.sleep(0.3)  # let an in-flight tick finish and stay out
+                settle_label = ("%.1fs" % float(settle)) if settle is not None else "profile default"
+                self.log("probing %d header(s), %s each" % (len(channels), settle_label))
+                # ``settle`` is the spin-down wait; spinning up is quicker, so the
+                # high point gets a proportionally shorter one.
+                kwargs = {}
+                if settle:
+                    kwargs["low_settle"] = float(settle)
+                    kwargs["high_settle"] = max(1.2, float(settle) * 0.7)
+                results = fanhardware.probe_channels(channels, self.log, **kwargs)
+                with self.lock:
+                    self.applied.clear()
+                    self.mode_at.clear()
+                    self.written.clear()
+                    self.duty_mismatch_at.clear()
+                    self.hold.clear()
+                    self.probe_results = {item["channel"]: item for item in results}
+                # Persist the whole result set, not just the channels the user goes
+                # on to manage: the detection table reads every header back, and a
+                # calibration should not evaporate because a header was left unticked.
+                self._store_probe(results)
+                return results
+            finally:
+                self.paused.clear()
 
     def _store_probe(self, results):
         """Write the latest probe results into the configuration."""
@@ -1350,31 +1366,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return False
         return hmac.compare_digest(token, expected)
 
-    def authorise(self):
-        """Return None when the request may proceed, else a rejection reason."""
-        identity = self.gateway_identity()
+    def _is_unix_socket_server(self):
+        return UnixHTTPServer is not None and isinstance(self.server, UnixHTTPServer)
 
-        if identity["userid"] is None:
-            if UnixHTTPServer is not None and isinstance(self.server,
-                                                         UnixHTTPServer):
-                # Reached the root-only Unix socket (0600) directly.
-                return None
-            if getattr(self.server, "auth_token", None):
-                if self._has_valid_auth_token():
-                    return None
-                return "需要认证令牌"
-            bind_host = getattr(self.server, "bind_host", None)
-            if (_is_loopback_host(bind_host)
-                    or getattr(self.server, "allow_remote_debug", False)):
-                return None
-            return "需要登录"
-
+    def _check_gateway_identity(self, identity):
         self.server.controller.record_identity(identity)
         if not self.server.require_admin:
             return None
         if str(identity["isadmin"]).strip().lower() in ("1", "true", "yes"):
             return None
         return "需要管理员权限"
+
+    def authorise(self):
+        """Return None when the request may proceed, else a rejection reason."""
+        identity = self.gateway_identity()
+
+        if self._is_unix_socket_server():
+            if identity["userid"] is None:
+                # Reached the root-only Unix socket (0600) directly.
+                return None
+            return self._check_gateway_identity(identity)
+
+        # TCP mode: when auth_token is configured, ALWAYS enforce token auth and
+        # never allow forged X-Trim-* gateway headers to bypass it.
+        if getattr(self.server, "auth_token", None):
+            if self._has_valid_auth_token():
+                return None
+            return "需要认证令牌"
+
+        bind_host = getattr(self.server, "bind_host", None)
+        is_loopback = _is_loopback_host(bind_host)
+        if not is_loopback and not getattr(self.server, "allow_remote_debug", False):
+            return "需要登录"
+
+        if identity["userid"] is None:
+            return None
+        return self._check_gateway_identity(identity)
 
     def authorise_diagnostics(self):
         """Authorisation for the diagnostic endpoints -- fail-closed.
@@ -1384,19 +1411,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
         instead of trusted (unless a configured auth token matches).
         """
         identity = self.gateway_identity()
-        if identity["userid"] is None:
-            if UnixHTTPServer is not None and isinstance(self.server,
-                                                         UnixHTTPServer):
+
+        if self._is_unix_socket_server():
+            if identity["userid"] is None:
                 return None
+            return self._check_gateway_identity(identity)
+
+        if getattr(self.server, "auth_token", None):
             if self._has_valid_auth_token():
                 return None
+            return "需要认证令牌"
+
+        bind_host = getattr(self.server, "bind_host", None)
+        if not _is_loopback_host(bind_host):
             return "需要登录"
-        self.server.controller.record_identity(identity)
-        if not self.server.require_admin:
-            return None
-        if str(identity["isadmin"]).strip().lower() in ("1", "true", "yes"):
-            return None
-        return "需要管理员权限"
+        if identity["userid"] is None:
+            return "需要登录"
+        return self._check_gateway_identity(identity)
 
     # -- static files ------------------------------------------------------ #
 
@@ -1612,14 +1643,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/action":
             action = (payload or {}).get("action")
             if action == "restore-auto":
-                restored = fanhardware.restore_all_to_auto(self.server.log)
-                controller.applied.clear()
-                controller.written.clear()
+                with controller._op_lock:
+                    controller.paused.set()
+                    try:
+                        time.sleep(0.05)
+                        restored = fanhardware.restore_all_to_auto(self.server.log)
+                        with controller.lock:
+                            controller.applied.clear()
+                            controller.mode_at.clear()
+                            controller.written.clear()
+                            controller.duty_mismatch_at.clear()
+                            controller.hold.clear()
+                    finally:
+                        controller.paused.clear()
                 self._json({"ok": True, "restored": restored})
             elif action == "skip-setup":
-                raw = dict(controller.config or {})
+                with controller.lock:
+                    raw = copy.deepcopy(controller.config or {})
                 raw["setup_complete"] = True
-                controller.apply_config(raw)
+                try:
+                    controller.apply_config(raw)
+                except OSError as exc:
+                    self._error(500, "cannot save config: %s" % exc)
+                    return
                 self._json({"ok": True})
             elif action == "refresh-hardware":
                 controller.refresh_hardware()
@@ -1786,7 +1832,7 @@ def cmd_run(args, log, paths):
         socket_path = paths["socket"]
         if os.path.exists(socket_path):
             os.unlink(socket_path)
-        os.makedirs(os.path.dirname(socket_path), exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(socket_path)), exist_ok=True)
         server = UnixHTTPServer(socket_path, Handler)
         # Only the fnOS gateway (/usr/trim/bin/trim_http_cgi, which runs as
         # root) needs to reach this socket.  Keeping it root-only stops any

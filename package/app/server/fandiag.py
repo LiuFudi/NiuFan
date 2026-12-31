@@ -348,8 +348,7 @@ def _board_section(out, errors):
                                     "容器内，或权限不足。"))
     out.append(_lines("dmidecode 主板",
                       _filtered(run_command(["dmidecode", "-t", "2"], errors),
-                                ("Manufacturer", "Product Name", "Version",
-                                 "Serial Number"))))
+                                ("Manufacturer", "Product Name", "Version"))))
 
 
 def _cpu_temps():
@@ -764,7 +763,7 @@ def _runtime_logs_section(ctx, out, _errors):
         out.append(_field("日志文件", "%s（%s）"
                           % (item.get("name"), item.get("path"))))
         if item.get("truncated"):
-            out.append(_field("  说明", "文件较大，仅保留前 1 MiB"))
+            out.append(_field("  说明", "文件较大，仅保留末尾 1 MiB"))
         out.append("\n" + (item.get("content") or "（空文件）") + "\n")
     if missing:
         out.append(_field("未找到的日志", "、".join(missing)))
@@ -900,13 +899,23 @@ class DiagnosticStore:
         handle = tempfile.NamedTemporaryFile(
             "w", encoding="utf-8", dir=self.directory, prefix=".diag-",
             suffix=".txt", delete=False)
+        tmp_name = handle.name
         try:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        finally:
             handle.close()
-        os.replace(handle.name, target)
+            os.replace(tmp_name, target)
+        except BaseException:
+            try:
+                handle.close()
+            except OSError:
+                pass
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
         try:
             os.chmod(target, 0o600)
         except OSError:

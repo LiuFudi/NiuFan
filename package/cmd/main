@@ -134,6 +134,10 @@ start_process() {
         sleep 1
         count=$((count + 1))
     done
+    if [ ! -S "$SOCKET" ]; then
+        log_msg "ERROR: daemon did not create socket $SOCKET within 15s"
+        return 1
+    fi
     log_msg "started (socket=$SOCKET)"
     return 0
 }
@@ -141,8 +145,17 @@ start_process() {
 stop_process() {
     local pid
     if ! pid="$(running_pid)"; then
-        # Nothing tracked, but a stray daemon may still hold the socket.
-        restore_bios
+        # Only sweep/restore if a stray daemon process was actually alive.
+        local strays
+        strays="$(leftover_pids)"
+        if [ -n "$strays" ]; then
+            local stray
+            for stray in $strays; do
+                kill -TERM "$stray" 2>/dev/null || true
+            done
+            sleep 1
+            restore_bios
+        fi
         rm -f "$SOCKET" 2>/dev/null
         return 0
     fi

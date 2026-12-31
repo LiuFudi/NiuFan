@@ -841,7 +841,8 @@ class RawSuperIoController:
         self.kind = identity.raw_kind
         self.chip = identity.model
         self.io = None
-        self._lock_path = "/tmp/niufan-hardware.lock"
+        lock_root = self._default_lock_root()
+        self._lock_path = os.path.join(lock_root, "niufan-hardware.lock")
         self._lock_file = None
         self._config = {}
         self._original = {}
@@ -849,11 +850,42 @@ class RawSuperIoController:
         self._closed = False
         self._open()
 
+    @staticmethod
+    def _default_lock_root():
+        for env_key in ("TRIM_PKGVAR", "XDG_RUNTIME_DIR"):
+            val = (os.environ.get(env_key) or "").strip()
+            if val:
+                return val
+        uid = os.geteuid() if hasattr(os, "geteuid") else 0
+        if uid == 0 and os.path.isdir("/run"):
+            return "/run/niufan"
+        home = (os.environ.get("HOME") or "").strip()
+        if home and home != "/" and os.path.isdir(home):
+            return os.path.join(home, ".cache", "niufan")
+        return os.path.join("/tmp", "niufan-%d" % uid)
+
     def _lock(self):
         if fcntl is None:
             raise PortAccessError("当前 Python 没有 fcntl，不能安全启用直接 I/O")
         try:
-            self._lock_file = open(self._lock_path, "a+")
+            lock_dir = os.path.dirname(os.path.abspath(self._lock_path))
+            os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+            st = os.lstat(lock_dir)
+            import stat as _stat
+            if not _stat.S_ISDIR(st.st_mode):
+                raise PortAccessError("锁目录不是真实目录：%s" % lock_dir)
+            if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+                raise PortAccessError("锁目录归属异常：%s" % lock_dir)
+            if lock_dir.startswith("/tmp/"):
+                os.chmod(lock_dir, 0o700)
+            flags = (
+                os.O_CREAT
+                | os.O_RDWR
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            fd = os.open(self._lock_path, flags, 0o600)
+            self._lock_file = os.fdopen(fd, "a+")
             fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             if self._lock_file:
@@ -883,6 +915,8 @@ class RawSuperIoController:
 
     def _open_nct(self):
         config = PortIO().open(self.identity.config_port, 2)
+        config_closed = False
+        base = None
         try:
             config.outb(self.identity.config_port, 0x87)
             config.outb(self.identity.config_port, 0x87)
@@ -909,14 +943,36 @@ class RawSuperIoController:
                 "old_enable": old_enable,
                 "old_lock": old_lock,
             }
+            if not (base & 0xfff8):
+                raise PortAccessError("Super-I/O I/O 基址无效（0x0）")
+        except Exception:
+            if not config_closed:
+                try:
+                    config.outb(self.identity.config_port, 0xaa)
+                except OSError:
+                    pass
+                config.close()
+                config_closed = True
+            if self._config:
+                self._close_nct()
+                self._config = {}
+            raise
         finally:
-            config.outb(self.identity.config_port, 0xaa)
-            config.close()
-        self.io = PortIO().open((base & 0xfff8) + 5, 2)
+            if not config_closed:
+                config.outb(self.identity.config_port, 0xaa)
+                config.close()
+                config_closed = True
+        try:
+            self.io = PortIO().open((base & 0xfff8) + 5, 2)
+        except Exception:
+            self._close_nct()
+            raise
         self._bank = None
 
     def _open_it87(self):
         config = PortIO().open(self.identity.config_port, 2)
+        config_closed = False
+        base = None
         try:
             config.outb(self.identity.config_port, 0x87)
             config.outb(self.identity.config_port, 0x01)
@@ -937,14 +993,35 @@ class RawSuperIoController:
                 "old_ldn": old_ldn,
                 "old_enable": old_enable,
             }
+            if not (base & 0xfff8):
+                raise PortAccessError("Super-I/O I/O 基址无效（0x0）")
+        except Exception:
+            if not config_closed:
+                try:
+                    config.outb(self.identity.config_port, 0x02)
+                    config.outb(self.identity.config_port + 1, 0x02)
+                except OSError:
+                    pass
+                config.close()
+                config_closed = True
+            if self._config:
+                self._close_it87()
+                self._config = {}
+            raise
         finally:
-            config.outb(self.identity.config_port, 0x02)
-            config.outb(self.identity.config_port + 1, 0x02)
-            config.close()
+            if not config_closed:
+                config.outb(self.identity.config_port, 0x02)
+                config.outb(self.identity.config_port + 1, 0x02)
+                config.close()
+                config_closed = True
         # The Super-I/O base points at the ISA register block; the
         # Environmental Controller window starts at +5, matching it87.c's
         # IT87_EC_OFFSET.
-        self.io = PortIO().open((base & 0xfff8) + 5, 2)
+        try:
+            self.io = PortIO().open((base & 0xfff8) + 5, 2)
+        except Exception:
+            self._close_it87()
+            raise
         self._bank = None
 
     def _nct_set_bank(self, register):

@@ -612,7 +612,11 @@ def check_ioctl_protocol_and_caching(check):
             and harness.ioctl_calls[1]["data_in_size"] == 40,
             "首次查询按序发送 PAGE_HEADER 与 PAGE_READ_CURRENT 并携带正确字段（含 timeout=10）",
         )
-        expected_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+        expected_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
         check.case(
             len(harness.open_calls) == 1
             and harness.open_calls[0] == ("/dev/mpt3ctl", expected_flags)

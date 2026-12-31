@@ -861,7 +861,8 @@ def restore_channel(channel, snapshot=None, log=None):
         if log:
             log("fan%d: automatic mode unavailable (%s), using full speed instead"
                 % (channel.index, exc))
-    channel.write_enable(channel.profile.manual)
+    if channel.enable_supported:
+        channel.write_enable(channel.profile.manual)
     channel.write_duty(255)
     return "full speed (last resort)"
 
@@ -1311,8 +1312,8 @@ class NvidiaGpuSensor(GpuSensor):
         self._read_at = 0.0
 
     def temperature(self):
-        now = time.time()
-        if now - self._read_at < self.CACHE_SECONDS:
+        now = time.monotonic()
+        if self._read_at > 0.0 and now - self._read_at < self.CACHE_SECONDS:
             return self.current
         self._read_at = now
         exe = shutil.which("nvidia-smi")
@@ -1831,7 +1832,11 @@ class MptHbaSensor(AuxSensor):
         """
         new_header = None
         clear_header = False
-        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
         fd = os.open(self.ctl_device, flags)
         try:
             if header is None:

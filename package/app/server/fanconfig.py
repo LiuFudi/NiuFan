@@ -454,12 +454,22 @@ def save(path, config):
     handle = tempfile.NamedTemporaryFile(
         "w", dir=directory, prefix=".config-", suffix=".json", delete=False
     )
+    tmp_name = handle.name
     try:
         json.dump(config, handle, indent=2, ensure_ascii=False)
         handle.write("\n")
         handle.flush()
         os.fsync(handle.fileno())
-    finally:
         handle.close()
-    os.replace(handle.name, path)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            handle.close()
+        except OSError:
+            pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return path
