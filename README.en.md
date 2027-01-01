@@ -311,6 +311,7 @@ python3 package/app/server/fancontrold.py run --host 127.0.0.1 --port 8099   # l
 |---|---|
 | Stop / uninstall | Normal shutdown restores the original state of the headers the daemon managed and leaves other headers untouched |
 | Daemon killed hard | After confirming the daemon has exited, stop or restart restores automatic mode or full speed only for headers recorded during this boot |
+| Boot ID unavailable | The running daemon can release headers it already controls but cannot take over new ones. Crash recovery reports an error and keeps the record for retry. It discards the record without touching fans only after confirming a reboot |
 | Fan removed from config | That header is restored to its **recorded pre-takeover state** (enable + duty) |
 | An enabled bound source fails | Curve duty stays at or above `fail_safe_duty` (full speed by default) and the UI warns |
 | Non-administrator | The server checks the gateway's `X-Trim-Isadmin` header and returns `403` unless it is true (fail-closed) |

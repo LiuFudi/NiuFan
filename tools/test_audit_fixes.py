@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from unittest import mock
 
@@ -66,6 +67,15 @@ class ControlSafetyTest(unittest.TestCase):
             "fans": [{"channel": 1, "mode": "manual", "manual_duty": 72}],
         })
         self.enterContext(mock.patch.object(fanhardware, "read_cpu", return_value=(30, "CPU")))
+        self.boot_id = str(uuid.uuid4())
+        read_text = fanhardware.read_text
+
+        def read_with_boot_id(path, limit=None):
+            if path == "/proc/sys/kernel/random/boot_id":
+                return self.boot_id
+            return read_text(path, limit)
+
+        self.enterContext(mock.patch.object(fanhardware, "read_text", read_with_boot_id))
 
     def test_stale_tick_cannot_write_after_config_or_channel_change(self):
         for change in ("config", "channels", "stop"):
@@ -266,6 +276,69 @@ class ControlSafetyTest(unittest.TestCase):
             self.assertFalse(os.path.exists(record))
             self.assertEqual(self.ch.duties, [72, 255])
             self.assertFalse(other.duties)
+
+    def test_unknown_boot_blocks_takeover_until_retry(self):
+        c = self.ctrl
+        valid = self.boot_id
+        for value in (None, "", valid[:-1], str(uuid.UUID(int=0))):
+            with self.subTest(value=value):
+                self.boot_id = value
+                c.tick()
+                self.assertFalse(self.ch.duties)
+                self.assertFalse(c.original)
+                self.assertFalse(os.path.exists(c.ownership_path))
+        self.boot_id = valid
+        c.tick()
+        self.assertEqual(self.ch.duties, [72])
+
+    def test_live_release_keeps_verified_boot_when_proc_becomes_unavailable(self):
+        c = self.ctrl
+        original_boot = self.boot_id
+        other = _NoEnableChannel()
+        other.index, other.controllable, other.enable, other.duty = 2, True, None, 140
+        c.channels[2] = other
+        c.tick()
+        c._apply_duty(other, 85)
+        self.boot_id = None
+        c._release_channels({1})
+        self.assertEqual(self.ch.duties, [72, 120])
+        for current in (None, str(uuid.uuid4())):
+            with self.subTest(current=current):
+                self.boot_id = current
+                with self.assertRaises(OSError):
+                    c._apply_duty(self.ch, 72)
+                with open(c.ownership_path) as handle:
+                    saved = json.load(handle)
+                self.assertEqual((saved["boot"], saved["channels"]), (original_boot, [2]))
+                self.assertEqual(set(c.original), {2})
+                self.assertEqual(self.ch.duties, [72, 120])
+        self.boot_id = None
+        c._release_channels(c.original)
+        self.assertEqual(other.duties, [85, 140])
+        self.assertFalse(os.path.exists(c.ownership_path))
+
+    def test_recovery_requires_two_valid_boot_ids(self):
+        c = self.ctrl
+        valid = self.boot_id
+        paths = {"var": os.path.dirname(c.config_path)}
+        args = mock.Mock(managed=True)
+        with mock.patch.object(fanhardware, "find_controller") as find, \
+                mock.patch.object(fanhardware, "close_active_controller"):
+            for invalid in (None, "", valid[:-1], 1, str(uuid.UUID(int=0))):
+                for saved, current in ((valid, invalid), (invalid, valid), (invalid, invalid)):
+                    with self.subTest(saved=saved, current=current):
+                        self.boot_id = current
+                        record = {"boot": saved, "channels": [1], "driver": "auto", "chip": "mock"}
+                        fanconfig.save(c.ownership_path, record)
+                        self.assertEqual(fancontrold.cmd_restore(args, c.log, paths), 1)
+                        find.assert_not_called()
+                        with open(c.ownership_path) as handle:
+                            self.assertEqual(json.load(handle), record)
+            self.boot_id = str(uuid.uuid4())
+            fanconfig.save(c.ownership_path, {"boot": valid, "channels": [1]})
+            self.assertEqual(fancontrold.cmd_restore(args, c.log, paths), 0)
+            self.assertFalse(os.path.exists(c.ownership_path))
+            find.assert_not_called()
 
     def test_release_journal_failure_is_retryable(self):
         c = self.ctrl

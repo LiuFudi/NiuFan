@@ -38,6 +38,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -91,12 +92,28 @@ class Log:
 # --------------------------------------------------------------------------- #
 
 
+def _require_boot_id(value):
+    """An unreadable or partial ID proves neither a reboot nor a match."""
+    try:
+        parsed = uuid.UUID(value) if isinstance(value, str) else None
+    except ValueError:
+        parsed = None
+    if parsed is None or not parsed.int or str(parsed) != value:
+        raise OSError("cannot verify boot ID for fan recovery")
+    return value
+
+
+def _current_boot_id():
+    return _require_boot_id(fanhardware.read_text("/proc/sys/kernel/random/boot_id"))
+
+
 class Controller:
     """Owns the fan state: it is the only place that writes PWM values."""
 
     def __init__(self, config_path, log):
         self.config_path = config_path
         self.ownership_path = None
+        self._ownership_boot_id = None
         self.log = log
         self.lock = threading.RLock()
         self._op_lock = threading.RLock()
@@ -640,13 +657,22 @@ class Controller:
                 os.unlink(self.ownership_path)
             except FileNotFoundError:
                 pass
+            self._ownership_boot_id = None
             return
+        # Shrinking a live record must still work if procfs becomes unreadable.
+        boot_id = self._ownership_boot_id
+        if boot_id is None or any(index not in self.original for index in indexes):
+            current = _current_boot_id()
+            if boot_id is not None and boot_id != current:
+                raise OSError("boot ID changed during fan control")
+            boot_id = current
         fanconfig.save(self.ownership_path, {
             "chip": self.chip,
             "driver": self.driver_preference,
             "channels": sorted(indexes),
-            "boot": fanhardware.read_text("/proc/sys/kernel/random/boot_id"),
+            "boot": boot_id,
         })
+        self._ownership_boot_id = boot_id
 
     def _remember_original(self, channel, snapshot=None):
         """Snapshot a channel's BIOS state before the first write to it.
@@ -1855,7 +1881,7 @@ def cmd_restore(args, log, paths):
         record = os.path.join(paths["var"], "fan-ownership.json")
         with open(record, "r") as handle:
             saved = json.load(handle)
-        if saved.get("boot") != fanhardware.read_text("/proc/sys/kernel/random/boot_id"):
+        if _require_boot_id(saved.get("boot")) != _current_boot_id():
             os.unlink(record)
             return 0
         expected = set(saved["channels"])

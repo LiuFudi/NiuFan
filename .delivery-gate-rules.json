@@ -41,6 +41,13 @@
       "fix_hint": "Wait for daemon exit and use restore --managed."
     },
     {
+      "id": "NIUFAN_UNCHECKED_BOOT_ID",
+      "severity": "P1",
+      "pattern": "(?:[\"']boot[\"']\\s*:|\\.get\\([\"']boot[\"']\\)\\s*(?:==|!=))\\s*(?:fanhardware\\.)?read_text\\(",
+      "message": "An unavailable boot ID cannot prove a match or a reboot.",
+      "fix_hint": "Validate both boot IDs before taking ownership, restoring fans or discarding a record."
+    },
+    {
       "id": "NIUFAN_NAS_VOLUME",
       "severity": "P1",
       "pattern": "(?<![A-Za-z0-9_])/vol[0-9]+/",
