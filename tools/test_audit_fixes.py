@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import http.client
 import io
@@ -1450,6 +1451,267 @@ class NiuFanAuditFixesTest(unittest.TestCase):
         self.assertEqual(ch.enable, 5)
         self.assertEqual(ch.duty, 90)
         self.assertIn(("enable", 5), restored)
+
+    def test_duplicate_unique_id_fails_closed_for_both_cards(self):
+        fanhardware._reset_hba_registry(clear=True)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                for host_name in ("host0", "host1"):
+                    hdir = os.path.join(td, "scsi_host", host_name)
+                    os.makedirs(hdir, exist_ok=True)
+                    for k, v in (
+                        ("proc_name", "mpt3sas"),
+                        ("unique_id", "0"),
+                        ("board_name", "SAS9300-8i"),
+                    ):
+                        with open(os.path.join(hdir, k), "w") as handle:
+                            handle.write(v + "\n")
+                sensors = fanhardware._discover_hba_sensors(
+                    os.path.join(td, "scsi_host", "host*")
+                )
+                self.assertEqual(len(sensors), 2)
+                self.assertTrue(all(s.ioc_number is None for s in sensors))
+                self.assertEqual(len({s.id for s in sensors}), 2)
+                self.assertEqual(len({s.label for s in sensors}), 2)
+                self.assertTrue(all(s.temperature() is None for s in sensors))
+                self.assertTrue(all(bool(s.last_error) for s in sensors))
+        finally:
+            fanhardware._reset_hba_registry(clear=True)
+
+    def test_reset_hba_preserves_healthy_cards_and_validates_id(self):
+        fanhardware._reset_hba_registry(clear=True)
+        try:
+            healthy = fanhardware._get_or_create_hba_sensor(
+                ("/dev/mpt3ctl", 0), "hba:mpt3sas0:temp1", "/dev/mpt3ctl",
+                "mpt3sas", 0, "阵列卡 HBA0", host="host0",
+            )
+            tripped = fanhardware._get_or_create_hba_sensor(
+                ("/dev/mpt3ctl", 1), "hba:mpt3sas1:temp1", "/dev/mpt3ctl",
+                "mpt3sas", 1, "阵列卡 HBA1", host="host1",
+            )
+            now = time.monotonic()
+            healthy._last_good = 55.0
+            healthy._last_good_at = now
+            healthy.current = 55.0
+            healthy._read_at = now
+            tripped._trip_circuit_breaker_locked("ENODATA tripped", now)
+
+            reset_count = fanhardware.reset_hba_circuit_breaker(None)
+            self.assertEqual(reset_count, 1)
+            self.assertEqual(healthy.cached_reading()[0], 55.0)
+            self.assertIsNone(tripped.disabled_reason)
+
+            # Empty / non-string id rejected with HTTP 400 on POST /api/action
+            c = fancontrold.Controller("/tmp/unused-cfg.json", lambda _m: None)
+            for bad_body in (b'{"action":"reset-hba","id":""}',
+                             b'{"action":"reset-hba","id":123}'):
+                h = object.__new__(fancontrold.Handler)
+                h.path = "/api/action"
+                h.command = "POST"
+                h.headers = {"Content-Length": str(len(bad_body))}
+                h.rfile = io.BytesIO(bad_body)
+                h.server = type("S", (), {
+                    "gateway_prefix": "",
+                    "controller": c,
+                    "diagnostics": None,
+                    "auth_token": None,
+                    "bind_host": "127.0.0.1",
+                    "allow_remote_debug": False,
+                    "require_admin": False,
+                })()
+                h.authorise = lambda: None
+                codes = []
+                h._error = lambda code, msg, close=False: codes.append((code, msg))
+                h.do_POST()
+                self.assertEqual(codes[0][0], 400)
+        finally:
+            fanhardware._reset_hba_registry(clear=True)
+
+    def test_cold_start_wait_prevents_tick1_false_degraded_and_warmup_label(self):
+        fanhardware._reset_hba_registry(clear=True)
+        try:
+            gate = threading.Event()
+            sensor = fanhardware.MptHbaSensor(
+                "hba:mpt3sas0:temp1", "/dev/mpt3ctl", "mpt3sas", 0, "阵列卡 9300-8i",
+            )
+            page7 = hba.build_io_unit_page7(ioc_temp=54, ioc_unit=2)
+
+            def slow_read(_hdr):
+                gate.wait(timeout=1.0)
+                return page7, "ok", None, (5, 10, 0), False
+
+            sensor._read_io_unit_page7 = slow_read
+            sensor.temperature()
+            self.assertTrue(sensor.is_warming_up())
+            self.assertEqual(sensor.seconds_until_due(), sensor.CACHE_SECONDS)
+            with mock.patch.object(fanhardware, "_discover_hba_sensors", return_value=[sensor]), \
+                    mock.patch.object(fanhardware, "hwmon_nodes", return_value=[]):
+                inv = fanhardware.list_temp_inventory([sensor])
+                row = next(r for r in inv if r["id"] == sensor.id)
+                self.assertIn("首次采样", row["reason"])
+
+            with tempfile.TemporaryDirectory() as td:
+                ctrl = fancontrold.Controller(os.path.join(td, "config.json"), lambda _m: None)
+                ctrl.aux = [sensor]
+                timer = threading.Timer(0.05, gate.set)
+                timer.start()
+                try:
+                    ctrl.wait_initial_hba_samples(timeout=1.0)
+                finally:
+                    timer.cancel()
+                self.assertFalse(sensor.is_warming_up())
+                self.assertEqual(sensor.cached_reading()[0], 54.0)
+        finally:
+            fanhardware._reset_hba_registry(clear=True)
+
+    def test_offline_enabled_gpu_and_aux_visible_in_source_list(self):
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = fancontrold.Controller(os.path.join(td, "config.json"), lambda _m: None)
+            ctrl.gpus = []
+            ctrl.aux = []
+            ctrl.config = fanconfig.normalise({
+                "sources": {
+                    "cpu": True,
+                    "hdd": False,
+                    "gpus": {"gpu:0000:01:00.0": True, "gpu:0000:02:00.0": False},
+                    "aux": {"aux:hba:mpt3sas0:temp1": True},
+                },
+                "fans": [{
+                    "channel": 1,
+                    "name": "FAN1",
+                    "mode": "curve",
+                    "source": ["cpu", "gpu:0000:01:00.0", "aux:hba:mpt3sas0:temp1"],
+                }],
+            })
+            items = {item["key"]: item for item in ctrl.source_list()}
+            self.assertIn("gpu:0000:01:00.0", items)
+            self.assertTrue(items["gpu:0000:01:00.0"]["missing"])
+            self.assertTrue(items["gpu:0000:01:00.0"]["enabled"])
+            self.assertNotIn("gpu:0000:02:00.0", items)
+            self.assertIn("aux:hba:mpt3sas0:temp1", items)
+            self.assertTrue(items["aux:hba:mpt3sas0:temp1"]["missing"])
+
+    def test_hwmon_host_parent_pairing_oem_placeholder_and_unsupported_backoff(self):
+        fanhardware._reset_hba_registry(clear=True)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                pci_dir = os.path.join(td, "devices", "0000:04:00.0")
+                host_dir = os.path.join(pci_dir, "host0")
+                os.makedirs(host_dir, exist_ok=True)
+                for k, v in (
+                    ("proc_name", "mpt3sas"),
+                    ("unique_id", "0"),
+                    ("board_name", "Unknown\x00"),
+                    ("version_product", "SAS3008  IT"),
+                ):
+                    with open(os.path.join(host_dir, k), "w") as handle:
+                        handle.write(v + "\n")
+                scsi_dir = os.path.join(td, "scsi_host")
+                os.makedirs(scsi_dir, exist_ok=True)
+                os.symlink(host_dir, os.path.join(scsi_dir, "host0"))
+
+                hwmon_dir = os.path.join(td, "hwmon0")
+                os.makedirs(hwmon_dir, exist_ok=True)
+                os.symlink(host_dir, os.path.join(hwmon_dir, "device"))
+                with open(os.path.join(hwmon_dir, "name"), "w") as handle:
+                    handle.write("mpt3sas\n")
+                with open(os.path.join(hwmon_dir, "temp1_input"), "w") as handle:
+                    handle.write("61000\n")
+
+                with mock.patch.object(
+                    fanhardware, "hwmon_nodes", return_value=[(hwmon_dir, "mpt3sas")]
+                ):
+                    sensors = fanhardware._discover_hba_sensors(
+                        os.path.join(scsi_dir, "host*")
+                    )
+                self.assertEqual(len(sensors), 1)
+                self.assertEqual(sensors[0].hwmon_path, hwmon_dir)
+                self.assertEqual(sensors[0].label, "阵列卡 SAS3008 IT")
+
+                # Switching from tripped ioctl sensor to hwmon clears disabled_reason
+                sensors[0].hwmon_path = None
+                sensors[0]._trip_circuit_breaker_locked("ENODATA", time.monotonic())
+                with mock.patch.object(
+                    fanhardware, "hwmon_nodes", return_value=[(hwmon_dir, "mpt3sas")]
+                ):
+                    sensors2 = fanhardware._discover_hba_sensors(
+                        os.path.join(scsi_dir, "host*")
+                    )
+                self.assertIs(sensors2[0], sensors[0])
+                self.assertIsNone(sensors2[0].disabled_reason)
+
+            # Unsupported PAGE_HEADER (IOCStatus=0x0022) & dual NOT_PRESENT jump to MAX_BACKOFF_SECONDS
+            for mode in ("invalid_page", "no_sensor"):
+                s = fanhardware.MptHbaSensor(
+                    "hba:mpt2sas0:temp1", "/dev/mpt2ctl", "mpt2sas", 0, "阵列卡 SAS2008",
+                )
+                if mode == "invalid_page":
+                    s._read_io_unit_page7 = lambda _h: (
+                        None, "unsupported", "阵列卡固件不支持 IO Unit Page 7（IOCStatus=0x0022）",
+                        None, True,
+                    )
+                else:
+                    s._read_io_unit_page7 = lambda _h: (
+                        hba.build_io_unit_page7(ioc_temp=0, ioc_unit=0, board_temp=0, board_unit=0),
+                        "ok", None, (5, 10, 0), False,
+                    )
+                hba.sample_sync(s)
+                self.assertEqual(s._retry_after, s.MAX_BACKOFF_SECONDS)
+        finally:
+            fanhardware._reset_hba_registry(clear=True)
+
+    def test_fintek_profiles_mpt_offsets_and_fandiag_hba_errors(self):
+        for chip in ("f71858ad", "f81966", "f81968"):
+            self.assertEqual(fanhardware.profile_for(chip).key, "f71882fg")
+        self.assertEqual(fanhardware.profile_for("f71806f").key, "f71805f")
+
+        # Complete struct mpt3_ioctl_command ABI offset check
+        ptr_sz = ctypes.sizeof(ctypes.c_void_p)
+        self.assertEqual(fanhardware._MptIoctlCommand.data_in_buf_ptr.offset, 16 + ptr_sz)
+        self.assertEqual(fanhardware._MptIoctlCommand.max_reply_bytes.offset, 16 + 4 * ptr_sz)
+        self.assertEqual(fanhardware._MptIoctlCommand.data_in_size.offset, 20 + 4 * ptr_sz)
+        self.assertEqual(fanhardware._MptIoctlCommand.data_sge_offset.offset, 32 + 4 * ptr_sz)
+
+        # fandiag includes HBA errors, temp_inventory HBA rows, and megaraid_sas/mpi3mr
+        self.assertIn("megaraid_sas", fandiag.MODULE_GREP)
+        self.assertIn("mpi3mr", fandiag.MODULE_GREP)
+        text, _errs = fandiag.build_report({
+            "app_name": "niufan",
+            "app_title": "NiuFan",
+            "version": fancontrold.VERSION,
+            "paths": {},
+            "status": {
+                "source_list": [{
+                    "key": "aux:hba:mpt3sas0:temp1",
+                    "label": "阵列卡 SAS9300-8i",
+                    "temperature": None,
+                    "enabled": True,
+                    "detail": "阵列卡 SAS9300-8i",
+                    "disabled_reason": "/dev/mpt3ctl 触发超时/硬件复位（ENODATA）",
+                }],
+                "fans": [],
+            },
+            "hardware": {
+                "channels": [],
+                "temp_inventory": [{
+                    "id": "hba:mpt3sas0:temp1",
+                    "chip": "mpt3sas",
+                    "label": "阵列卡 SAS9300-8i",
+                    "temperature": None,
+                    "role": "skipped",
+                    "reason": "ENODATA 熔断",
+                }],
+            },
+            "config": None,
+            "channels": [],
+            "unsupported": [],
+            "runtime_logs": [],
+            "runtime_logs_missing": [],
+            "controllable_fan_controller_count": 0,
+        })
+        self.assertIn("熔断=/dev/mpt3ctl", text)
+        self.assertIn("阵列卡温度清单", text)
+        self.assertIn("ENODATA 熔断", text)
 
 
 if __name__ == "__main__":

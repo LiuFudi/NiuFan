@@ -924,14 +924,31 @@ class Controller:
                 state["error"] = str(exc)
                 channel.last_error = str(exc)
                 self.log("fan%d write failed: %s" % (fan["channel"], exc))
-            self.fan_state[fan["channel"]] = state
+            with self.lock:
+                self.fan_state[fan["channel"]] = state
 
-        self.degraded = any(
-            state.get("degraded") for state in self.fan_state.values()
-        )
-        self.updated = time.time()
+        with self.lock:
+            self.degraded = any(
+                state.get("degraded") for state in self.fan_state.values()
+            )
+            self.updated = time.time()
 
     # -- lifecycle --------------------------------------------------------- #
+
+    def wait_initial_hba_samples(self, timeout=1.5):
+        """Wait briefly for cold-start HBA probes so tick 1 avoids false fail-safe."""
+        with self.lock:
+            hbas = [s for s in self.aux if isinstance(s, fanhardware.MptHbaSensor)]
+        if not hbas or timeout <= 0:
+            return
+        deadline = time.monotonic() + float(timeout)
+        for sensor in hbas:
+            if self.stop_event.is_set() or not sensor.is_warming_up():
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sensor.wait_refresh(timeout=remaining)
 
     def run(self):
         config = self.config or fanconfig.DEFAULT_CONFIG
@@ -954,19 +971,27 @@ class Controller:
                     break
                 with self.lock:
                     hbas = [s for s in self.aux if isinstance(s, fanhardware.MptHbaSensor)]
+                    is_degraded = self.degraded
                 if hbas:
                     dues = [
                         d for d in (s.seconds_until_due(now) for s in hbas)
                         if d is not None
                     ]
-                    next_due = min(dues) if dues else fanhardware.MptHbaSensor.CACHE_SECONDS
-                    delay = min(remaining, max(0.5, next_due))
+                    if dues:
+                        delay = min(remaining, max(0.5, min(dues)))
+                    else:
+                        delay = remaining
                 else:
                     delay = remaining
                 if self.stop_event.wait(delay) or delay == remaining:
                     break
+                woke_for_recovery = False
                 for sensor in hbas:
-                    sensor.temperature()
+                    val = sensor.temperature()
+                    if is_degraded and val is not None:
+                        woke_for_recovery = True
+                if woke_for_recovery:
+                    break
         self.log("control loop stopped")
 
     def start(self):
@@ -1123,16 +1148,24 @@ class Controller:
         """Describe every temperature source for the UI, in display order.
 
         The frontend renders exactly this list, so a machine with two GPUs just
-        gets two cards -- the UI needs no idea how many GPUs exist.
+        gets two cards -- the UI needs no idea how many GPUs exist.  Offline
+        GPU/aux keys that are still enabled or bound to a fan are also surfaced
+        so the user can see why fail-safe engaged and disable/unbind them.
         """
         with self.lock:
             gpus = list(self.gpus)
             aux = list(self.aux)
+            config = self.config or fanconfig.DEFAULT_CONFIG
         sources = self._source_state()
+        wanted = config["sources"]
+        gpu_switches = wanted.get("gpus") or {}
+        aux_switches = wanted.get("aux") or {}
 
         items = []
+        seen_keys = set()
 
-        def add(key, kind, label, info):
+        def add(key, kind, label, info, missing=False):
+            seen_keys.add(key)
             item = {
                 "key": key,
                 "kind": kind,
@@ -1141,6 +1174,8 @@ class Controller:
                 "temperature": info.get("temperature"),
                 "detail": info.get("detail"),
             }
+            if missing:
+                item["missing"] = True
             for field in ("last_error", "disabled_reason"):
                 if info.get(field):
                     item[field] = info[field]
@@ -1152,11 +1187,45 @@ class Controller:
             label = "显卡%d" % index if len(gpus) > 1 else "显卡"
             add(key, "gpu", label,
                 sources.get(key) or {"detail": gpu.label or gpu.id})
+
+        bound_keys = set()
+        for fan in config.get("fans") or ():
+            for key in fan.get("source") or ():
+                bound_keys.add(str(key))
+
+        for key in sorted(set(gpu_switches) | {k for k in bound_keys
+                                               if k.startswith(fanconfig.GPU_PREFIX)}):
+            if key in seen_keys:
+                continue
+            enabled = bool(gpu_switches.get(key, False))
+            if not enabled and key not in bound_keys:
+                continue
+            ident = key[len(fanconfig.GPU_PREFIX):]
+            add(key, "gpu", "显卡（离线 %s）" % ident, {
+                "enabled": enabled,
+                "temperature": None,
+                "detail": "设备未检测到或已移除，关闭开关并保存可解除失效保护",
+            }, missing=True)
+
         add("hdd", "hdd", "硬盘", sources.get("hdd") or {})
         for sensor in aux:
             key = fanconfig.AUX_PREFIX + sensor.id
             add(key, "aux", sensor.label or sensor.id,
                 sources.get(key) or {"detail": sensor.label or sensor.id})
+
+        for key in sorted(set(aux_switches) | {k for k in bound_keys
+                                               if k.startswith(fanconfig.AUX_PREFIX)}):
+            if key in seen_keys:
+                continue
+            enabled = bool(aux_switches.get(key, False))
+            if not enabled and key not in bound_keys:
+                continue
+            ident = key[len(fanconfig.AUX_PREFIX):]
+            add(key, "aux", "离线传感器（%s）" % ident, {
+                "enabled": enabled,
+                "temperature": None,
+                "detail": "传感器未检测到或已移除，关闭开关并保存可解除失效保护",
+            }, missing=True)
         return items
 
     def status(self):
@@ -1843,8 +1912,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._error(400, "channels must be integers")
                 return
             try:
-                with controller._op_lock:
-                    config = controller.apply_setup(indexes)
+                config = controller.apply_setup(indexes)
             except OSError as exc:
                 self._error(500, "cannot save config: %s" % exc)
                 return
@@ -1876,19 +1944,40 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return
                 self._json({"ok": True, "hardware": controller.hardware_info()})
             elif action == "reset-hba":
-                sensor_id = (payload or {}).get("id") or None
-                if isinstance(sensor_id, str) and sensor_id.startswith(fanconfig.AUX_PREFIX):
-                    sensor_id = sensor_id[len(fanconfig.AUX_PREFIX):]
-                reset_count = fanhardware.reset_hba_circuit_breaker(sensor_id)
-                with controller.lock:
-                    hbas = [
-                        s for s in controller.aux
-                        if isinstance(s, fanhardware.MptHbaSensor)
-                        and (sensor_id is None or s.id == sensor_id)
-                    ]
-                for sensor in hbas:
-                    sensor.temperature()
+                raw_id = (payload or {}).get("id")
+                if raw_id is not None:
+                    if not isinstance(raw_id, str) or not raw_id.strip():
+                        self._error(400, "id must be a non-empty string")
+                        return
+                    sensor_id = raw_id.strip()
+                    if sensor_id.startswith(fanconfig.AUX_PREFIX):
+                        sensor_id = sensor_id[len(fanconfig.AUX_PREFIX):]
+                else:
+                    sensor_id = None
+                try:
+                    with controller._op_lock:
+                        controller._require_running()
+                        reset_count = fanhardware.reset_hba_circuit_breaker(sensor_id)
+                        with controller.lock:
+                            hbas = [
+                                s for s in controller.aux
+                                if isinstance(s, fanhardware.MptHbaSensor)
+                                and (sensor_id is None or s.id == sensor_id)
+                            ]
+                        for sensor in hbas:
+                            if sensor_id is not None or sensor.cached_reading()[0] is None:
+                                sensor.temperature()
+                        deadline = time.monotonic() + 0.5
+                        for sensor in hbas:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            sensor.wait_refresh(timeout=remaining)
+                except OSError as exc:
+                    self._error(500, "cannot reset HBA: %s" % exc)
+                    return
                 self._json({"ok": True, "reset": reset_count,
+                            "status": controller.status(),
                             "hardware": controller.hardware_info()})
             elif action == "driver-mode":
                 mode = str((payload or {}).get("mode") or "")
@@ -2077,6 +2166,7 @@ def cmd_run(args, log, paths):
     controller.load_driver_preference()
     controller.refresh_hardware()
     controller.load_config()
+    controller.wait_initial_hba_samples(timeout=1.5)
 
     gateway_prefix = args.gateway_prefix
 

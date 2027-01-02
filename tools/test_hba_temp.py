@@ -535,7 +535,9 @@ def check_discovery(check, tmpdir):
             fanhardware._reset_hba_registry(clear=True)
             tdir = os.path.join(tmpdir, "rand_topo_%d" % trial)
             n_hosts = rng.randint(1, 5)
-            expected_keys = set()
+            host_specs = []
+            drv_counts = {}
+            uid_counts = {}
             for idx in range(n_hosts):
                 drv = rng.choice(["mpt2sas", "mpt3sas"])
                 uid = rng.choice([None, 0, 1])
@@ -543,9 +545,19 @@ def check_discovery(check, tmpdir):
                 host_name = "host%d" % idx
                 _make_host(tdir, host_name, drv, unique_id=uid,
                            board_name=bname)
+                drv_counts[drv] = drv_counts.get(drv, 0) + 1
+                if uid is not None:
+                    uid_counts[(drv, uid)] = uid_counts.get((drv, uid), 0) + 1
+                host_specs.append((drv, uid, host_name))
+            expected_keys = set()
+            for drv, uid, host_name in host_specs:
                 ctl = fanhardware.MPT_HBA_DEVICES[drv]
+                ambiguous = (
+                    (uid is None and drv_counts[drv] > 1)
+                    or (uid is not None and uid_counts[(drv, uid)] > 1)
+                )
                 expected_keys.add(
-                    (ctl, uid) if uid is not None else (ctl, 0, host_name)
+                    (ctl, None, host_name) if ambiguous else (ctl, uid or 0)
                 )
             found = fanhardware._discover_hba_sensors(
                 os.path.join(tdir, "scsi_host", "host*")

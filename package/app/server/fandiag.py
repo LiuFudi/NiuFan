@@ -59,7 +59,8 @@ MAX_AGE_DAYS = 7
 
 #: hwmon drivers that mean "this is a GPU fan / disk bay / CPU sensor".
 MODULE_GREP = ("nct|it87|f718|w836|coretemp|k10temp|zenpower|nvidia|amdgpu|"
-               "radeon|nouveau|i915|xe|drivetemp|nvme|smartctl|mpt3sas|mpt2sas")
+               "radeon|nouveau|i915|xe|drivetemp|nvme|smartctl|mpt3sas|mpt2sas|"
+               "megaraid_sas|mpi3mr")
 #: Modules whose presence (or absence) explains a missing controller.
 CANDIDATE_MODULES = ("nct6775", "nct6683", "it87", "f71882fg", "w83627ehf",
                      "drivetemp", "coretemp", "k10temp")
@@ -646,15 +647,37 @@ def _sensors_section(ctx, out, errors):
     status = ctx.get("status") or {}
     sources = status.get("source_list") or []
     if sources:
-        out.append(_lines("应用温度源",
-                          "\n".join("%s (%s): %s C [%s]%s"
-                                    % (item.get("label"), item.get("key"),
-                                       item.get("temperature"),
-                                       "已启用" if item.get("enabled")
-                                       else "未参与调速",
-                                       " · " + str(item.get("detail"))
-                                       if item.get("detail") else "")
-                                    for item in sources)))
+        source_lines = []
+        for item in sources:
+            extra = []
+            if item.get("detail"):
+                extra.append(str(item.get("detail")))
+            if item.get("disabled_reason"):
+                extra.append("熔断=%s" % item.get("disabled_reason"))
+            elif item.get("last_error"):
+                extra.append("错误=%s" % item.get("last_error"))
+            source_lines.append(
+                "%s (%s): %s C [%s]%s"
+                % (item.get("label"), item.get("key"),
+                   item.get("temperature"),
+                   "已启用" if item.get("enabled") else "未参与调速",
+                   " · " + " | ".join(extra) if extra else "")
+            )
+        out.append(_lines("应用温度源", "\n".join(source_lines)))
+    inventory = (ctx.get("hardware") or {}).get("temp_inventory") or []
+    hba_rows = [row for row in inventory
+                if str(row.get("id") or "").startswith("hba:")]
+    if hba_rows:
+        out.append(_lines(
+            "阵列卡温度清单",
+            "\n".join(
+                "%s (%s, %s): %s C [%s]%s"
+                % (row.get("label"), row.get("id"), row.get("chip"),
+                   row.get("temperature"), row.get("role"),
+                   " · " + str(row.get("reason")) if row.get("reason") else "")
+                for row in hba_rows
+            ),
+        ))
     fans = status.get("fans") or []
     if fans:
         out.append(_lines("应用风扇状态",

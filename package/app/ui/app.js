@@ -289,6 +289,10 @@ function sourceDetailText(src) {
 
 function sourceCard(src) {
   const on = sourceEnabledInCfg(src.key, src.enabled);
+  const resetBtn = (src.disabled_reason && src.key.indexOf('aux:hba:') === 0)
+    ? '<p class="source-actions"><button type="button" class="btn ghost btn-sm" ' +
+      'data-reset-hba="' + esc(src.key) + '">重置阵列卡熔断</button></p>'
+    : '';
   return '' +
     '<div class="source' + (on ? ' on' : '') + '" data-source="' + esc(src.key) + '">' +
       '<div class="source-head">' +
@@ -298,6 +302,7 @@ function sourceCard(src) {
       '</div>' +
       '<p class="source-temp"><b data-live="temp">' + fmtTemp(src.temperature, 0) + '</b><small>°C</small></p>' +
       '<p class="source-detail" data-live="detail">' + esc(sourceDetailText(src)) + '</p>' +
+      resetBtn +
       '<p class="source-hint' + (on ? ' hidden' : '') + '">未参与调速，仅显示读数</p>' +
     '</div>';
 }
@@ -325,6 +330,26 @@ function bindSourceToggles() {
       if (hint) hint.classList.toggle('hidden', input.checked);
       updateAuxSummary();
       renderFanSources();
+    });
+  });
+  $$('[data-reset-hba]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const key = btn.dataset.resetHba;
+      btn.disabled = true;
+      btn.textContent = '重置中…';
+      try {
+        const res = await api('api/action', { action: 'reset-hba', id: key });
+        if (res && res.status) status = res.status;
+        if (res && res.hardware) hardware = res.hardware;
+        lastSourceKeys = '';
+        renderSources();
+        renderFanSources();
+        toast('已重置阵列卡熔断状态并重新探测');
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = '重置阵列卡熔断';
+        toast('重置失败：' + err.message, true);
+      }
     });
   });
 }
@@ -470,28 +495,8 @@ function buildFanCard(fan, channelInfo) {
                 MODE_LABELS[key] + (unsupported ? '（不支持）' : '') + '</option>';
             }).join('') +
           '</select></div>' +
-        '<div class="field"><span class="field-label">温度来源</span>' +
-          (function () {
-            const list = sourcesList();
-            const main = list.filter((src) => src.kind !== 'aux');
-            const aux = list.filter((src) => src.kind === 'aux');
-            const box = (src) =>
-              '<label><input type="checkbox" class="fan-src" value="' + esc(src.key) + '"' +
-              ((fan.source || []).indexOf(src.key) >= 0 ? ' checked' : '') + '>' +
-              esc(src.label) + '</label>';
-            // Secondary readings fold away here too: a fan card listing every
-            // motherboard and ACPI input alongside CPU / GPU / disks buries the
-            // three that actually get used.
-            const picked = aux.filter((src) => (fan.source || []).indexOf(src.key) >= 0);
-            return '<div class="checks">' + main.map(box).join('') + '</div>' +
-              (aux.length
-                ? '<details class="fold fold-inline"' + (picked.length ? ' open' : '') + '>' +
-                  '<summary>其它温度源（' + aux.length + ' 路' +
-                  (picked.length ? '，已选 ' + picked.length + ' 路' : '') + '）</summary>' +
-                  '<div class="checks">' + aux.map(box).join('') + '</div>' +
-                  '</details>'
-                : '');
-          })() +
+        '<div class="field fan-src-field"><span class="field-label">温度来源</span>' +
+          renderFanSourceMarkup(fan) +
         '</div>' +
         '<div class="field"><label>最低转速</label><div class="range-row">' +
           '<input type="range" class="fan-min" min="0" max="255" value="' + fan.min_duty + '">' +
@@ -535,14 +540,7 @@ function buildFanCard(fan, channelInfo) {
   modeSelect.addEventListener('change', syncMode);
   syncMode();
 
-  $$('.fan-src', card).forEach((input) => {
-    input.addEventListener('change', () => {
-      let picked = $$('.fan-src', card).filter((i) => i.checked).map((i) => i.value);
-      if (!picked.length) { input.checked = true; picked = [input.value]; }
-      fan.source = picked;
-      syncSourceFold(card, picked);
-    });
-  });
+  bindFanSourceInputs(card, fan);
 
   bindRange(card, '.fan-min', '.fan-min-v', (v) => { fan.min_duty = v; });
   bindRange(card, '.fan-max', '.fan-max-v', (v) => { fan.max_duty = v; });
@@ -595,6 +593,51 @@ function renderFans() {
     });
     box.appendChild(row);
   }
+}
+
+function renderFanSourceMarkup(fan) {
+  const list = sourcesList();
+  const main = list.filter((src) => src.kind !== 'aux');
+  const aux = list.filter((src) => src.kind === 'aux');
+  const box = (src) =>
+    '<label><input type="checkbox" class="fan-src" value="' + esc(src.key) + '"' +
+    ((fan.source || []).indexOf(src.key) >= 0 ? ' checked' : '') + '>' +
+    esc(src.label) + '</label>';
+  // Secondary readings fold away here too: a fan card listing every
+  // motherboard and ACPI input alongside CPU / GPU / disks buries the
+  // three that actually get used.
+  const picked = aux.filter((src) => (fan.source || []).indexOf(src.key) >= 0);
+  return '<div class="checks">' + main.map(box).join('') + '</div>' +
+    (aux.length
+      ? '<details class="fold fold-inline"' + (picked.length ? ' open' : '') + '>' +
+        '<summary>其它温度源（' + aux.length + ' 路' +
+        (picked.length ? '，已选 ' + picked.length + ' 路' : '') + '）</summary>' +
+        '<div class="checks">' + aux.map(box).join('') + '</div>' +
+        '</details>'
+      : '');
+}
+
+function bindFanSourceInputs(card, fan) {
+  $$('.fan-src', card).forEach((input) => {
+    input.addEventListener('change', () => {
+      let picked = $$('.fan-src', card).filter((i) => i.checked).map((i) => i.value);
+      if (!picked.length) { input.checked = true; picked = [input.value]; }
+      fan.source = picked;
+      syncSourceFold(card, picked);
+    });
+  });
+}
+
+function refreshFanSourceBoxes() {
+  if (!cfg) return;
+  const fansByCh = new Map((cfg.fans || []).map((f) => [String(f.channel), f]));
+  $$('.fan').forEach((card) => {
+    const fan = fansByCh.get(String(card.dataset.channel));
+    const field = $('.fan-src-field', card);
+    if (!fan || !field) return;
+    field.innerHTML = '<span class="field-label">温度来源</span>' + renderFanSourceMarkup(fan);
+    bindFanSourceInputs(card, fan);
+  });
 }
 
 function renderFanSources() {
@@ -702,13 +745,13 @@ function updateLive() {
       : '运行中';
   }
 
-  // Re-render the source grid if the set of sources changed (e.g. a GPU or HBA
-  // was added or removed), otherwise just refresh the readings in place.
-  const keys = sourcesList().map((src) => src.key).join(',');
+  // Re-render the source grid if the set of sources (or HBA breaker state)
+  // changed, updating fan checkboxes in place without interrupting curve drag.
+  const keys = sourcesList().map((src) => src.key + (src.disabled_reason ? '!tripped' : '')).join(',');
   if (keys !== lastSourceKeys) {
     lastSourceKeys = keys;
     renderSources();
-    if (cfg) renderFans();
+    refreshFanSourceBoxes();
     renderFanSources();
   }
   const diskKeys = ((status.devices || []).map((d) => d.id || d.device)).join(',');

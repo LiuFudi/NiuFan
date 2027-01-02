@@ -192,18 +192,19 @@ PROFILES = (
     ControllerProfile(
         key="f71882fg",
         label="Fintek F718xx / F8000",
-        prefixes=("f71808e", "f71808a", "f71858fg", "f71862fg", "f71863fg",
-                  "f71868a", "f71869",
-                  "f71869a", "f71882fg", "f71883fg", "f71889fg", "f71889ed", "f71889a",
-                  "f8000", "f81768d", "f81801u", "f81865f", "f81866a"),
+        prefixes=("f71808e", "f71808a", "f71858fg", "f71858ad", "f71862fg",
+                  "f71863fg", "f71868a", "f71869",
+                  "f71869a", "f71882fg", "f71883fg", "f71889fg", "f71889ed",
+                  "f71889a", "f8000", "f81768d", "f81801u", "f81865f",
+                  "f81866a", "f81966", "f81968"),
         manual=1,
         auto=2,            # 3 = thermostat mode, F8000 duty-cycle only
         modules=("f71882fg",),
     ),
     ControllerProfile(
         key="f71805f",
-        label="Fintek F71805F / F71872F",
-        prefixes=("f71805f", "f71872f"),
+        label="Fintek F71805F / F71806F / F71872F",
+        prefixes=("f71805f", "f71806f", "f71872f"),
         manual=1, auto=2,
         modules=("f71805f",),
     ),
@@ -710,11 +711,10 @@ class FanChannel:
 
     @property
     def duty(self):
-        """Current PWM duty 0-255 in hwmon convention.
+        """Current PWM duty 0-255 in hwmon convention (0 = stopped, 255 = full).
 
-        qnap8528's register runs backwards (0 = full speed, 255 = slowest), so
-        the value is inverted here to keep every caller on 0 = stopped,
-        255 = full speed.
+        When a profile sets ``invert_pwm=True``, invert the register reading
+        here so every caller stays on the standard 0..255 convention.
         """
         if self.transport is not None:
             value = self.transport.read_duty(self.index)
@@ -1648,7 +1648,7 @@ def reset_hba_circuit_breaker(sensor_id=None):
     for sensor in sensors:
         if sensor_id is not None and sensor.id != sensor_id:
             continue
-        if sensor.reset_circuit_breaker():
+        if sensor.reset_circuit_breaker(force=(sensor_id is not None)):
             count += 1
     if sensor_id is None:
         with _MPT_REGISTRY_LOCK:
@@ -1893,6 +1893,7 @@ class MptHbaSensor(AuxSensor):
         self.last_error = None
         self.disabled_reason = None
         self._refresh_in_flight = False
+        self._rescan_pending = False
         self._refresh_done = threading.Event()
         self._refresh_done.set()
         self._worker = None
@@ -1928,13 +1929,21 @@ class MptHbaSensor(AuxSensor):
             _MPT_IOC_DISABLED[self._ioc_key] = reason
         return None
 
-    def reset_circuit_breaker(self):
+    def reset_circuit_breaker(self, force=True):
         """Manually re-arm this sensor after a fatal circuit-breaker trip."""
         with self._lock:
             was_disabled = bool(self.disabled_reason)
             with _MPT_REGISTRY_LOCK:
                 if _MPT_IOC_DISABLED.pop(self._ioc_key, None) is not None:
                     was_disabled = True
+            needs_reset = (
+                was_disabled
+                or force
+                or self.last_error is not None
+                or (self._last_good is None and self._refresh_in_flight)
+            )
+            if not needs_reset:
+                return False
             self._gen += 1
             self.disabled_reason = None
             self.last_error = None
@@ -2018,7 +2027,10 @@ class MptHbaSensor(AuxSensor):
                     fd, self.ioc_number, _MPI2_CONFIG_ACTION_PAGE_HEADER
                 )
                 if status != 0:
-                    return None, "hard", _format_mpt_ioc_status(status), None, True
+                    kind = ("unsupported"
+                            if status == _MPI2_IOCSTATUS_CONFIG_INVALID_PAGE
+                            else "hard")
+                    return None, kind, _format_mpt_ioc_status(status), None, True
                 if length < 5:
                     return (
                         None, "hard",
@@ -2067,10 +2079,15 @@ class MptHbaSensor(AuxSensor):
         )
         return self._retry_after
 
-    def _apply_hard_failure_locked(self, done_at):
+    def _apply_hard_failure_locked(self, done_at, max_backoff=False):
         # A later busy reply must not revive a value invalidated by this failure.
+        had_good = self._last_good is not None
         self._last_good = self._last_good_at = self._page_header = None
-        self._backoff_seconds_locked()
+        if max_backoff and not had_good:
+            self._fail_count += 1
+            self._retry_after = self.MAX_BACKOFF_SECONDS
+        else:
+            self._backoff_seconds_locked()
         self.current = None
         self._read_at = done_at
         return None
@@ -2180,11 +2197,16 @@ class MptHbaSensor(AuxSensor):
                     if kind == "transient":
                         self._apply_transient_busy_locked(done_at)
                     else:
-                        self._apply_hard_failure_locked(done_at)
+                        self._apply_hard_failure_locked(
+                            done_at, max_backoff=(kind == "unsupported")
+                        )
                     return
                 if value is None:
                     self.last_error = reason
-                    self._apply_hard_failure_locked(done_at)
+                    self._apply_hard_failure_locked(
+                        done_at,
+                        max_backoff=(reason == "阵列卡未报告温度传感器"),
+                    )
                     return
 
                 self._fail_count = 0
@@ -2192,6 +2214,8 @@ class MptHbaSensor(AuxSensor):
                 self._last_good = value
                 self._last_good_at = done_at
                 self.last_error = None
+                if hwmon_path:
+                    self.disabled_reason = None
                 self.current = value
                 self._read_at = done_at
         finally:
@@ -2199,7 +2223,22 @@ class MptHbaSensor(AuxSensor):
                 if self._worker is threading.current_thread():
                     self._worker = None
                     self._refresh_in_flight = False
-                    self._refresh_done.set()
+                    rescan = self._rescan_pending
+                    self._rescan_pending = False
+                    if rescan and not self._is_disabled_locked():
+                        self._start_refresh_locked()
+                    else:
+                        self._refresh_done.set()
+
+    def is_warming_up(self):
+        """Return True while the very first sample is still in flight."""
+        with self._lock:
+            return (
+                self._read_at is None
+                and self._refresh_in_flight
+                and self.last_error is None
+                and not self._is_disabled_locked()
+            )
 
     def wait_refresh(self, timeout=2.0):
         """Wait for any in-flight background sample to complete."""
@@ -2210,6 +2249,8 @@ class MptHbaSensor(AuxSensor):
         with self._lock:
             if self._is_disabled_locked():
                 return None
+            if self._refresh_in_flight:
+                return self.CACHE_SECONDS
             if self._read_at is None:
                 return 0.0
             if now is None:
@@ -2237,8 +2278,13 @@ class MptHbaSensor(AuxSensor):
                 or now < self._read_at
                 or now - self._read_at >= self._retry_after
             )
-            if due and not self._refresh_in_flight:
-                self._start_refresh_locked()
+            if due:
+                if not self._refresh_in_flight:
+                    self._start_refresh_locked()
+                elif self._read_at is None:
+                    # A reset cleared _read_at while a stale worker was still
+                    # exiting; schedule one fresh pass as soon as it finishes.
+                    self._rescan_pending = True
             return cached
 
     def as_dict(self):
@@ -2262,10 +2308,26 @@ def _scsi_host_pci_address(host_path):
     return None
 
 
+_OEM_PLACEHOLDER_NAMES = frozenset({
+    "unknown", "n/a", "na", "none", "default", "default string",
+    "to be filled by o.e.m.", "not specified",
+})
+
+
+def _clean_hba_name(raw):
+    if not raw:
+        return None
+    cleaned = "".join(ch if ord(ch) >= 0x20 else " " for ch in raw)
+    cleaned = " ".join(cleaned.split())
+    if not cleaned or cleaned.lower() in _OEM_PLACEHOLDER_NAMES:
+        return None
+    return cleaned
+
+
 def _hba_label(host_path, driver, ioc_number):
     """Human-readable label for a Broadcom / LSI HBA host."""
-    board = (read_text(os.path.join(host_path, "board_name")) or "").strip()
-    product = (read_text(os.path.join(host_path, "version_product")) or "").strip()
+    board = _clean_hba_name(read_text(os.path.join(host_path, "board_name")))
+    product = _clean_hba_name(read_text(os.path.join(host_path, "version_product")))
     name = board or product
     if not name:
         name = _pci_label(_scsi_host_pci_address(host_path))
@@ -2275,12 +2337,12 @@ def _hba_label(host_path, driver, ioc_number):
 
 
 def _mpt_hwmon_by_pci():
-    """Map PCI addresses to native kernel ``mpt3sas`` hwmon directories."""
+    """Map PCI addresses to native kernel ``mpt3sas``/``mpt2sas`` hwmon dirs."""
     by_pci = {}
     for path, name in hwmon_nodes():
-        if name != "mpt3sas":
+        if name not in MPT_HBA_DEVICES:
             continue
-        address = _pci_address(path)
+        address = _pci_address(path) or _scsi_host_pci_address(path)
         if address and address not in by_pci:
             by_pci[address] = path
     return by_pci
@@ -2318,6 +2380,8 @@ def _get_or_create_hba_sensor(registry_key, ident, ctl_device, driver,
                 sensor._last_good_at = None
                 sensor.current = None
                 sensor.last_error = None
+                if hwmon_path:
+                    sensor.disabled_reason = None
     return sensor
 
 
@@ -2328,6 +2392,7 @@ def _discover_hba_sensors(scsi_host_glob=None):
     mpt_hwmons = _mpt_hwmon_by_pci()
     hosts = []
     host_counts = {}
+    uid_counts = {}
     for host_path in glob.glob(scsi_host_glob):
         driver = (read_text(os.path.join(host_path, "proc_name")) or "").strip()
         ctl_device = MPT_HBA_DEVICES.get(driver)
@@ -2340,6 +2405,9 @@ def _discover_hba_sensors(scsi_host_glob=None):
         host_counts[driver] = host_counts.get(driver, 0) + 1
         has_unique_id = raw_unique_id is not None and 0 <= raw_unique_id <= 0xffffffff
         ioc_number = raw_unique_id if has_unique_id else 0
+        if has_unique_id:
+            uid_key = (driver, raw_unique_id)
+            uid_counts[uid_key] = uid_counts.get(uid_key, 0) + 1
         hosts.append((driver, ioc_number, host_index, host_name, host_path,
                       ctl_device, has_unique_id))
     hosts.sort()
@@ -2348,8 +2416,14 @@ def _discover_hba_sensors(scsi_host_glob=None):
     seen_registry_keys = set()
     for (driver, ioc_number, _idx, host_name, host_path, ctl_device,
          has_unique_id) in hosts:
-        # IOC 0 is only a usable fallback when this driver has a single host.
-        if not has_unique_id and host_counts[driver] > 1:
+        # IOC 0 is only a usable fallback when this driver has a single host,
+        # and duplicate unique_id values across hosts of the same driver must
+        # fail closed rather than dropping the second card or polling IOC 0 twice.
+        ambiguous_uid = (
+            (not has_unique_id and host_counts[driver] > 1)
+            or (has_unique_id and uid_counts.get((driver, ioc_number), 0) > 1)
+        )
+        if ambiguous_uid:
             ioc_number = None
             registry_key = (ctl_device, None, host_name)
             ident = "hba:%s:%s:temp1" % (driver, host_name)
@@ -2567,7 +2641,12 @@ def list_temp_inventory(aux_sensors=None):
             reason = None
         else:
             role = "skipped"
-            reason = last_error or "读数为 0 或无法读取"
+            if last_error:
+                reason = last_error
+            elif reader.is_warming_up():
+                reason = "正在首次采样..."
+            else:
+                reason = "读数为 0 或无法读取"
         rows.append({
             "id": sensor.id,
             "chip": sensor.chip,
