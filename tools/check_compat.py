@@ -377,7 +377,7 @@ def check_config_location(fancontrold, workdir):
         expected = os.path.join(appdest, "etc", "config.json")
         check.case(paths["config"] == expected,
                    "默认配置路径 = %s" % paths["config"])
-        check.case("/var/" not in paths["config"].replace(os.sep, "/"),
+        check.case("var" not in os.path.relpath(paths["config"], appdest).split(os.sep),
                    "配置不在 var/ 下")
 
         etc = os.path.join(workdir, "pkgetc")
@@ -447,6 +447,10 @@ def check_upgrade_scripts(root):
                % (dangerous or "干净"))
     check.case("rm -f \"${APPDEST}/app.sock\" \"${PKGVAR}/app.pid\"" in uninstall,
                "卸载只清运行期残留（app.sock / app.pid）")
+    check.case('"${SCRIPT_DIR}/main" stop' in uninstall_init
+               and "|| true" not in uninstall_init
+               and '"$DAEMON" restore' not in uninstall,
+               "卸载只通过停服流程恢复接管过的通道，失败时中止")
     check.case("User data (TRIM_PKGETC/TRIM_PKGVAR) is deliberately preserved"
                in uninstall, "卸载脚本写明保留用户数据")
     check.case("cp -f \"${PKGETC}/config.json\" \"${PKGVAR}/config.backup.json\""
@@ -658,7 +662,7 @@ def check_diagnostics_policy(root, workdir, fancontrold, fanconfig, fandiag):
     check.case(disk is not None and "WCC7K1234567" not in disk,
                "报告里的硬盘标识已脱敏（%s）" % disk)
     masked = fandiag.sanitise({"password": "hunter2", "token": "abcd123456",
-                               "media_path": "/vol1/1000/photo"})
+                               "media_path": os.path.join(workdir, "media")})
     check.case(masked["password"] == "**已脱敏**"
                and masked["token"] == "**已脱敏**",
                "口令 / token 字段在报告里被抹掉")

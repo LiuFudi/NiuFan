@@ -88,8 +88,10 @@ find "$SOURCE" -name '*.fpk' -delete 2>/dev/null || true
 #    the committed generated module so a clean checkout can still build.
 GENERATOR="$HERE/tools/make_donate_qr.py"
 if [ -f "$GENERATOR" ]; then
-    QR_DIR="${NIUFAN_QR_DIR:-/vol1/1000/软件开发/收款码}"
-    "$PYTHON" "$GENERATOR" "$HERE" "$QR_DIR"
+    QR_DIR="${NIUFAN_QR_DIR:-}"
+    if [ -n "$QR_DIR" ]; then
+        "$PYTHON" "$GENERATOR" "$HERE" "$QR_DIR"
+    fi
 fi
 [ -f "$SOURCE/app/ui/donate-qr.js" ] || {
     echo "build-fpk: app/ui/donate-qr.js is missing - run tools/make_donate_qr.py" >&2
@@ -140,11 +142,11 @@ mv -f "$BUILT" "$ARTIFACT"
 #    produced and verified its own (《通用开发规范》3.1).
 KEEP="${APPNAME}-${VERSION}-${ARCH}-${SYSTEM}.fpk ${APPNAME}-${VERSION}-source.tar.gz ${APPNAME}-${VERSION}-source.zip SHA256SUMS"
 for file in "$DIST"/*; do
-    [ -e "$file" ] || continue
+    [ -e "$file" ] || [ -L "$file" ] || continue
     case " $KEEP " in
         *" $(basename "$file") "*) ;;
         *) echo "build-fpk: 清理旧产物 $(basename "$file")"
-           rm -f "$file" ;;
+           rm -rf "$file" ;;
     esac
 done
 

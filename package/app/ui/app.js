@@ -30,6 +30,9 @@ let hardware = { channels: [], disks: [] };
 let diagnostics = null;
 let pollTimer = null;
 let toastTimer = null;
+let refreshSeq = 0;
+let refreshInFlight = false;
+let lastDiskKeys = null;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.prototype.slice.call(root.querySelectorAll(sel));
@@ -160,7 +163,11 @@ function toSvg(svg, event) {
 function attachCurveEditor(svg, fan) {
   const g = geometry();
   let dragIndex = -1;
-  const redraw = () => drawCurve(svg, fan.points, liveTempFor(fan), livePercentFor(fan));
+  fan.points.sort((a, b) => a[0] - b[0]);
+  const redraw = () => {
+    fan.points.sort((a, b) => a[0] - b[0]);
+    drawCurve(svg, fan.points, liveTempFor(fan), livePercentFor(fan));
+  };
 
   svg.addEventListener('pointerdown', (event) => {
     const dot = event.target.closest ? event.target.closest('.curve-dot') : null;
@@ -176,7 +183,9 @@ function attachCurveEditor(svg, fan) {
     const pts = fan.points;
     const lower = dragIndex > 0 ? pts[dragIndex - 1][0] + 1 : 0;
     const upper = dragIndex < pts.length - 1 ? pts[dragIndex + 1][0] - 1 : 120;
-    const temp = Math.max(lower, Math.min(upper, Math.round(g.tOf(pos.x))));
+    const temp = lower > upper
+      ? pts[dragIndex][0]
+      : Math.max(lower, Math.min(upper, Math.round(g.tOf(pos.x))));
     pts[dragIndex] = [temp, Math.round(g.pOf(pos.y))];
     redraw();
   });
@@ -191,12 +200,23 @@ function attachCurveEditor(svg, fan) {
   svg.addEventListener('pointercancel', endDrag);
 
   svg.addEventListener('dblclick', (event) => {
+    if (event.target.closest && event.target.closest('.curve-dot')) return;
     if (fan.points.length >= 8) { toast('每条曲线最多 8 个节点', true); return; }
     const pos = toSvg(svg, event);
-    fan.points.push([
-      Math.max(20, Math.min(119, Math.round(g.tOf(pos.x)))),
-      Math.round(g.pOf(pos.y))
-    ]);
+    const used = new Set(fan.points.map((pt) => Math.round(pt[0])));
+    const base = Math.max(20, Math.min(119, Math.round(g.tOf(pos.x))));
+    let temp = null;
+    for (let offset = 0; offset <= 100; offset++) {
+      for (const candidate of (offset ? [base + offset, base - offset] : [base])) {
+        if (candidate >= 20 && candidate <= 119 && !used.has(candidate)) {
+          temp = candidate;
+          break;
+        }
+      }
+      if (temp !== null) break;
+    }
+    if (temp === null) { toast('该温度附近已无可用位置', true); return; }
+    fan.points.push([temp, Math.round(g.pOf(pos.y))]);
     fan.points.sort((a, b) => a[0] - b[0]);
     redraw();
     toast('已添加节点，记得保存');
@@ -217,11 +237,25 @@ function attachCurveEditor(svg, fan) {
 
 /* ------------------------------------------------------------ rendering -- */
 
+function sourceEnabledInCfg(key, fallback) {
+  if (!cfg || !cfg.sources) return !!fallback;
+  if (key.indexOf('gpu:') === 0) {
+    return !!(cfg.sources.gpus && cfg.sources.gpus[key]);
+  }
+  if (key.indexOf('aux:') === 0) {
+    return !!(cfg.sources.aux && cfg.sources.aux[key]);
+  }
+  if (Object.prototype.hasOwnProperty.call(cfg.sources, key)) {
+    return !!cfg.sources[key];
+  }
+  return !!fallback;
+}
+
 function liveTempFor(fan) {
   let best = null;
   (fan.source || []).forEach((key) => {
     const info = (status && status.sources && status.sources[key]) || null;
-    if (!info || info.enabled === false) return;   // off sources do not drive fans
+    if (!info || !sourceEnabledInCfg(key, info.enabled)) return;
     const value = info.temperature;
     if (value === null || value === undefined) return;
     best = (best === null) ? value : Math.max(best, value);
@@ -246,8 +280,19 @@ function livePercentFor(fan) {
   return Number(live.percent);
 }
 
+function sourceDetailText(src) {
+  if (src.temperature === null || src.temperature === undefined) {
+    return src.disabled_reason || src.last_error || src.detail || '不可用';
+  }
+  return src.detail || '—';
+}
+
 function sourceCard(src) {
-  const on = !!src.enabled;
+  const on = sourceEnabledInCfg(src.key, src.enabled);
+  const resetBtn = (src.disabled_reason && src.key.indexOf('aux:hba:') === 0)
+    ? '<p class="source-actions"><button type="button" class="btn ghost btn-sm" ' +
+      'data-reset-hba="' + esc(src.key) + '">重置阵列卡熔断</button></p>'
+    : '';
   return '' +
     '<div class="source' + (on ? ' on' : '') + '" data-source="' + esc(src.key) + '">' +
       '<div class="source-head">' +
@@ -256,7 +301,8 @@ function sourceCard(src) {
           (on ? ' checked' : '') + '><span class="track"><span class="knob"></span></span></label>' +
       '</div>' +
       '<p class="source-temp"><b data-live="temp">' + fmtTemp(src.temperature, 0) + '</b><small>°C</small></p>' +
-      '<p class="source-detail" data-live="detail">' + esc(src.detail || '—') + '</p>' +
+      '<p class="source-detail" data-live="detail">' + esc(sourceDetailText(src)) + '</p>' +
+      resetBtn +
       '<p class="source-hint' + (on ? ' hidden' : '') + '">未参与调速，仅显示读数</p>' +
     '</div>';
 }
@@ -264,6 +310,8 @@ function sourceCard(src) {
 function bindSourceToggles() {
   $$('[data-src-toggle]').forEach((input) => {
     input.addEventListener('change', () => {
+      if (!cfg) return;
+      if (!cfg.sources) cfg.sources = {};
       const key = input.dataset.srcToggle;
       // GPUs and extra sensors each keep their own map so that a card which is
       // not present on this machine cannot be confused with one that is off.
@@ -284,6 +332,26 @@ function bindSourceToggles() {
       renderFanSources();
     });
   });
+  $$('[data-reset-hba]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const key = btn.dataset.resetHba;
+      btn.disabled = true;
+      btn.textContent = '重置中…';
+      try {
+        const res = await api('api/action', { action: 'reset-hba', id: key });
+        if (res && res.status) status = res.status;
+        if (res && res.hardware) hardware = res.hardware;
+        lastSourceKeys = '';
+        renderSources();
+        renderFanSources();
+        toast('已重置阵列卡熔断状态并重新探测');
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = '重置阵列卡熔断';
+        toast('重置失败：' + err.message, true);
+      }
+    });
+  });
 }
 
 /** Keep the fold's own label honest about what is inside it. */
@@ -292,7 +360,7 @@ function updateAuxSummary() {
   if (!summary) return;
   const aux = sourcesList().filter((src) => src.kind === 'aux');
   if (!aux.length) return;
-  const active = aux.filter((src) => src.enabled).length;
+  const active = aux.filter((src) => sourceEnabledInCfg(src.key, src.enabled)).length;
   summary.textContent = '其它温度源（' + aux.length + ' 路' +
     (active ? '，已启用 ' + active + ' 路' : '') + '）';
 }
@@ -427,28 +495,8 @@ function buildFanCard(fan, channelInfo) {
                 MODE_LABELS[key] + (unsupported ? '（不支持）' : '') + '</option>';
             }).join('') +
           '</select></div>' +
-        '<div class="field"><span class="field-label">温度来源</span>' +
-          (function () {
-            const list = sourcesList();
-            const main = list.filter((src) => src.kind !== 'aux');
-            const aux = list.filter((src) => src.kind === 'aux');
-            const box = (src) =>
-              '<label><input type="checkbox" class="fan-src" value="' + esc(src.key) + '"' +
-              ((fan.source || []).indexOf(src.key) >= 0 ? ' checked' : '') + '>' +
-              esc(src.label) + '</label>';
-            // Secondary readings fold away here too: a fan card listing every
-            // motherboard and ACPI input alongside CPU / GPU / disks buries the
-            // three that actually get used.
-            const picked = aux.filter((src) => (fan.source || []).indexOf(src.key) >= 0);
-            return '<div class="checks">' + main.map(box).join('') + '</div>' +
-              (aux.length
-                ? '<details class="fold fold-inline"' + (picked.length ? ' open' : '') + '>' +
-                  '<summary>其它温度源（' + aux.length + ' 路' +
-                  (picked.length ? '，已选 ' + picked.length + ' 路' : '') + '）</summary>' +
-                  '<div class="checks">' + aux.map(box).join('') + '</div>' +
-                  '</details>'
-                : '');
-          })() +
+        '<div class="field fan-src-field"><span class="field-label">温度来源</span>' +
+          renderFanSourceMarkup(fan) +
         '</div>' +
         '<div class="field"><label>最低转速</label><div class="range-row">' +
           '<input type="range" class="fan-min" min="0" max="255" value="' + fan.min_duty + '">' +
@@ -492,14 +540,7 @@ function buildFanCard(fan, channelInfo) {
   modeSelect.addEventListener('change', syncMode);
   syncMode();
 
-  $$('.fan-src', card).forEach((input) => {
-    input.addEventListener('change', () => {
-      let picked = $$('.fan-src', card).filter((i) => i.checked).map((i) => i.value);
-      if (!picked.length) { input.checked = true; picked = [input.value]; }
-      fan.source = picked;
-      syncSourceFold(card, picked);
-    });
-  });
+  bindFanSourceInputs(card, fan);
 
   bindRange(card, '.fan-min', '.fan-min-v', (v) => { fan.min_duty = v; });
   bindRange(card, '.fan-max', '.fan-max-v', (v) => { fan.max_duty = v; });
@@ -547,16 +588,62 @@ function renderFans() {
         manual_duty: 128
       });
       renderFans();
+      renderFanSources();
       toast('已添加通道 CH' + channel + '，保存后生效');
     });
     box.appendChild(row);
   }
 }
 
+function renderFanSourceMarkup(fan) {
+  const list = sourcesList();
+  const main = list.filter((src) => src.kind !== 'aux');
+  const aux = list.filter((src) => src.kind === 'aux');
+  const box = (src) =>
+    '<label><input type="checkbox" class="fan-src" value="' + esc(src.key) + '"' +
+    ((fan.source || []).indexOf(src.key) >= 0 ? ' checked' : '') + '>' +
+    esc(src.label) + '</label>';
+  // Secondary readings fold away here too: a fan card listing every
+  // motherboard and ACPI input alongside CPU / GPU / disks buries the
+  // three that actually get used.
+  const picked = aux.filter((src) => (fan.source || []).indexOf(src.key) >= 0);
+  return '<div class="checks">' + main.map(box).join('') + '</div>' +
+    (aux.length
+      ? '<details class="fold fold-inline"' + (picked.length ? ' open' : '') + '>' +
+        '<summary>其它温度源（' + aux.length + ' 路' +
+        (picked.length ? '，已选 ' + picked.length + ' 路' : '') + '）</summary>' +
+        '<div class="checks">' + aux.map(box).join('') + '</div>' +
+        '</details>'
+      : '');
+}
+
+function bindFanSourceInputs(card, fan) {
+  $$('.fan-src', card).forEach((input) => {
+    input.addEventListener('change', () => {
+      let picked = $$('.fan-src', card).filter((i) => i.checked).map((i) => i.value);
+      if (!picked.length) { input.checked = true; picked = [input.value]; }
+      fan.source = picked;
+      syncSourceFold(card, picked);
+    });
+  });
+}
+
+function refreshFanSourceBoxes() {
+  if (!cfg) return;
+  const fansByCh = new Map((cfg.fans || []).map((f) => [String(f.channel), f]));
+  $$('.fan').forEach((card) => {
+    const fan = fansByCh.get(String(card.dataset.channel));
+    const field = $('.fan-src-field', card);
+    if (!fan || !field) return;
+    field.innerHTML = '<span class="field-label">温度来源</span>' + renderFanSourceMarkup(fan);
+    bindFanSourceInputs(card, fan);
+  });
+}
+
 function renderFanSources() {
   // grey out sources that are switched off: a fan may reference them, but they
   // contribute nothing until the source itself is enabled
-  const state = new Map(sourcesList().map((src) => [src.key, !!src.enabled]));
+  const state = new Map(sourcesList().map((src) => [src.key, sourceEnabledInCfg(src.key, src.enabled)]));
   $$('.fan').forEach((card) => {
     $$('.fan-src', card).forEach((input) => {
       const off = state.get(input.value) === false;
@@ -572,7 +659,7 @@ function renderSettings() {
     { key: 'interval', label: '控制周期（秒）', min: 1, max: 60, hint: '每次读取温度并调整风扇的间隔' },
     { key: 'hdd_interval', label: '硬盘温度读取间隔（秒）', min: 10, max: 3600, hint: '间隔越长越不容易唤醒休眠硬盘' },
     { key: 'hysteresis', label: '温度迟滞（°C）', min: 0, max: 20, hint: '降温超过该幅度才允许风扇降速，避免反复变速' },
-    { key: 'fail_safe_duty', label: '失效保护转速', min: 0, max: 255, hint: '所有温度源都不可用时使用', duty: true }
+    { key: 'fail_safe_duty', label: '失效保护转速', min: 0, max: 255, hint: '任一已启用的绑定温度源失效时，转速不低于此值', duty: true }
   ];
   box.innerHTML = fields.map((f) => {
     const value = cfg[f.key];
@@ -658,13 +745,19 @@ function updateLive() {
       : '运行中';
   }
 
-  // Re-render the source grid if the set of sources changed (e.g. a GPU was
-  // added or removed), otherwise just refresh the readings in place.
-  const keys = sourcesList().map((src) => src.key).join(',');
+  // Re-render the source grid if the set of sources (or HBA breaker state)
+  // changed, updating fan checkboxes in place without interrupting curve drag.
+  const keys = sourcesList().map((src) => src.key + (src.disabled_reason ? '!tripped' : '')).join(',');
   if (keys !== lastSourceKeys) {
     lastSourceKeys = keys;
     renderSources();
+    refreshFanSourceBoxes();
     renderFanSources();
+  }
+  const diskKeys = ((status.devices || []).map((d) => d.id || d.device)).join(',');
+  if (diskKeys !== lastDiskKeys) {
+    lastDiskKeys = diskKeys;
+    if (cfg) renderDisks();
   }
   $$('.source').forEach((card) => {
     const src = sourceByKey(card.dataset.source);
@@ -672,7 +765,7 @@ function updateLive() {
     const temp = $('[data-live="temp"]', card);
     const detail = $('[data-live="detail"]', card);
     if (temp) temp.textContent = fmtTemp(src.temperature, 0);
-    if (detail) detail.textContent = src.detail || '不可用';
+    if (detail) detail.textContent = sourceDetailText(src);
   });
 
   $$('[data-disk]').forEach((row) => {
@@ -703,13 +796,21 @@ function updateLive() {
   });
 }
 
-async function refresh() {
+async function refresh(fromTimer) {
+  if (fromTimer && refreshInFlight) return;
+  const seq = ++refreshSeq;
+  refreshInFlight = true;
   try {
-    status = await api('status');
+    const next = await api('status');
+    if (seq !== refreshSeq) return;
+    status = next;
     updateLive();
   } catch (err) {
+    if (seq !== refreshSeq) return;
     $('#health').className = 'pulse err';
     $('#subtitle').textContent = '后端连接失败：' + err.message;
+  } finally {
+    if (seq === refreshSeq) refreshInFlight = false;
   }
 }
 
@@ -721,14 +822,15 @@ async function loadConfig() {
 }
 
 async function save() {
+  if (!cfg) { toast('配置尚未加载', true); return; }
   const button = $('#btn-save');
   button.disabled = true;
   try {
     const result = await api('config', { method: 'POST', body: JSON.stringify(cfg) });
     cfg = result.config;
+    await refresh();
     renderAll();
     toast('已保存并生效');
-    await refresh();
   } catch (err) {
     toast(err.message, true);
   } finally {
@@ -759,7 +861,7 @@ async function boot() {
   // Which fan controllers this machine exposes decides whether the detection
   // page has to warn and offer the log export, so it is fetched up front.
   await loadDiagnostics();
-  pollTimer = setInterval(refresh, 2000);
+  pollTimer = setInterval(() => refresh(true), 2000);
   if (status && status.needs_setup) {
     showAlert(setupForced()
       ? '首次使用：请先完成风扇转速标定，然后点击「应用并保存」。'
@@ -781,25 +883,44 @@ $('#btn-reload').addEventListener('click', async () => {
 });
 
 $('#btn-restore').addEventListener('click', async () => {
+  if (!cfg) { toast('配置尚未加载', true); return; }
   if (!window.confirm('立即让主板 BIOS 接管所有风扇？')) return;
   try {
     await api('action', { method: 'POST', body: JSON.stringify({ action: 'restore-auto' }) });
+    cfg.enabled = false;
+    $('#master').checked = false;
     await refresh();
-    toast('所有风扇已交还 BIOS');
+    toast('已暂停调速，已恢复自动模式或回退全速');
   } catch (err) {
+    await refresh();
+    if (status) cfg.enabled = $('#master').checked = !!status.enabled;
     toast(err.message, true);
   }
 });
 
 $('#master').addEventListener('change', async (event) => {
-  cfg.enabled = event.target.checked;
+  if (!cfg) {
+    event.target.checked = false;
+    toast('配置尚未加载', true);
+    return;
+  }
+  const previous = !!cfg.enabled;
+  const next = !!event.target.checked;
+  cfg.enabled = next;
+  event.target.disabled = true;
   try {
     const result = await api('config', { method: 'POST', body: JSON.stringify(cfg) });
     cfg = result.config;
     toast(cfg.enabled ? '已启用调速' : '已暂停调速，风扇交还 BIOS');
     await refresh();
   } catch (err) {
+    cfg.enabled = previous;
+    event.target.checked = previous;
+    await refresh();
+    if (status) cfg.enabled = event.target.checked = !!status.enabled;
     toast(err.message, true);
+  } finally {
+    event.target.disabled = false;
   }
 });
 
@@ -845,6 +966,7 @@ function driverPickerHtml(driverMode) {
 function bindDriverPicker() {
   $$('[data-driver-mode]').forEach((button) => {
     button.addEventListener('click', () => {
+      setupState.autoSwitchedFromFnos = false;
       switchDriverMode(button.dataset.driverMode, true);
     });
   });
@@ -859,10 +981,7 @@ function feedbackLinksHtml() {
   '</div>';
 }
 
-function copyText(value) {
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    return navigator.clipboard.writeText(value);
-  }
+function fallbackCopyText(value) {
   const input = document.createElement('textarea');
   input.value = value;
   input.style.position = 'fixed';
@@ -870,12 +989,20 @@ function copyText(value) {
   document.body.appendChild(input);
   input.focus();
   input.select();
+  let ok = false;
   try {
-    document.execCommand('copy');
+    ok = document.execCommand('copy');
   } finally {
     input.remove();
   }
-  return Promise.resolve();
+  return ok ? Promise.resolve() : Promise.reject(new Error('copy failed'));
+}
+
+function copyText(value) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    return navigator.clipboard.writeText(value).catch(() => fallbackCopyText(value));
+  }
+  return fallbackCopyText(value);
 }
 
 function bindFailureActions() {
@@ -886,7 +1013,9 @@ function bindFailureActions() {
   const copy = $('#copy-qq');
   if (copy) {
     copy.addEventListener('click', () => {
-      copyText(copy.dataset.qq).then(() => toast('QQ 群号已复制'));
+      copyText(copy.dataset.qq)
+        .then(() => toast('QQ 群号已复制'))
+        .catch(() => toast('复制失败，请手动复制：' + copy.dataset.qq, true));
     });
   }
 }
@@ -1028,13 +1157,41 @@ function setupProbed() {
   return !!(setupState.results && setupState.results.length);
 }
 
-function openSetup() {
+let openSetupSeq = 0;
+
+async function openSetup() {
+  const seq = ++openSetupSeq;
   setupState.selected = null;
+  setupState.autoSwitchedFromFnos = false;
+  setupState.autoSwitchTried = false;
+  const hadChannels = (hardware.channels || []).length > 0;
   $('#setup').classList.remove('hidden');
   renderSetup();
-  // Refresh the "can we control a fan at all?" answer every time the dialog is
-  // opened: it is what decides whether the export banner is shown.
-  loadDiagnostics();
+  // Refresh both hardware inventory and diagnostics so the wizard never shows
+  // frozen readings from initial page load.
+  try {
+    const [freshHw, freshStatus] = await Promise.all([
+      api('hardware'),
+      api('status').catch(() => status)
+    ]);
+    if (seq !== openSetupSeq
+        || $('#setup').classList.contains('hidden')
+        || setupState.probing || setupState.switching || setupState.busy) {
+      return;
+    }
+    hardware = freshHw || hardware;
+    if (freshStatus) status = freshStatus;
+    if (!hadChannels && (hardware.channels || []).length > 0
+        && setupState.selected && setupState.selected.size === 0) {
+      setupState.selected = null;
+    }
+    renderSetup();
+  } catch (err) {
+    /* keep rendering the existing snapshot */
+  }
+  if (seq === openSetupSeq && !$('#setup').classList.contains('hidden')) {
+    loadDiagnostics();
+  }
 }
 
 function closeSetup() {
@@ -1085,7 +1242,10 @@ function renderSetup() {
     bindDriverPicker();
     bindFailureActions();
     note.textContent = '';
+    $('#setup-close').classList.remove('hidden');
     $('#setup-apply').disabled = true;
+    $('#setup-probe').disabled = true;
+    $('#setup-select-detected').disabled = true;
     return;
   }
 
@@ -1267,8 +1427,11 @@ function renderSetup() {
     });
   });
 
+  const busyActions = setupState.probing || setupState.switching || setupState.busy;
   $('#setup-close').classList.toggle('hidden', forced);
-  $('#setup-apply').disabled = !controllable || (forced && !calibrated);
+  $('#setup-apply').disabled = busyActions || !controllable || (forced && !calibrated);
+  $('#setup-probe').disabled = busyActions || !controllable;
+  $('#setup-select-detected').disabled = busyActions;
 
   const stored = channels.filter((c) => c.stored).length;
   const stamped = channels
@@ -1332,43 +1495,60 @@ async function switchDriverMode(mode, autoProbe) {
     note.innerHTML = '<span class="spin"></span>正在切换到' +
       esc(driverPreferenceLabel(mode)) + '…';
   }
+  let switched = false;
   try {
     const res = await api('action', {
       method: 'POST',
       body: JSON.stringify({ action: 'driver-mode', mode: mode })
     });
+    switched = true;
     hardware = res.hardware || hardware;
-    status = await api('status');
+    status = res.status || await api('status');
     cfg = await api('config');
     setupState.results = null;
     setupState.selected = null;
     setupState.failure = null;
     setupState.autoSwitchTried = true;
     renderAll();
-    renderSetup();
+    await loadDiagnostics();
     toast('已切换到' + driverPreferenceLabel(mode) +
           '，正在刷新设备状态');
-    if (autoProbe && (hardware.channels || []).length) {
-      await probeOnce();
-      renderSetup();
-    }
-    return true;
   } catch (err) {
     toast('切换驱动失败：' + err.message, true);
-    return false;
-  } finally {
     setupState.switching = false;
     renderSetup();
+    return false;
   }
+
+  if (autoProbe && (hardware.channels || []).length) {
+    const prevProbing = setupState.probing;
+    setupState.probing = true;
+    renderSetup();
+    if (note) {
+      note.innerHTML = '<span class="spin"></span>已切换到' +
+        esc(driverPreferenceLabel(mode)) + '，正在重新标定…';
+    }
+    try {
+      await probeOnce();
+    } catch (err) {
+      toast('切换驱动后标定失败：' + err.message, true);
+    } finally {
+      setupState.probing = prevProbing;
+    }
+  }
+  setupState.switching = false;
+  renderSetup();
+  return switched;
 }
 
 async function runProbe() {
-  if (setupState.probing) return;
+  if (setupState.probing || setupState.switching) return;
   setupState.probing = true;
   const button = $('#setup-probe');
   const note = $('#setup-note');
+  renderSetup();
   button.disabled = true;
-  note.innerHTML = '<span class="spin"></span>正在逐路标定（先约 30% 再全速，各等转速稳定）…';
+  note.innerHTML = '<span class="spin"></span>正在逐路标定（先全速再降到 0%，各等转速稳定）…';
   try {
     await probeOnce();
     let summary = setupResultsSummary();
@@ -1419,6 +1599,7 @@ async function runProbe() {
       setupState.failure = null;
     }
 
+    setupState.probing = false;
     renderSetup();
     const found = summary.detected.length;
     const dead = summary.unresponsive.length;
@@ -1430,12 +1611,12 @@ async function runProbe() {
     toast('检测失败：' + err.message, true);
   } finally {
     setupState.probing = false;
-    button.disabled = false;
+    renderSetup();
   }
 }
 
 async function applySetup() {
-  if (setupState.busy) return;
+  if (setupState.busy || setupState.probing || setupState.switching) return;
   setupState.busy = true;
   const button = $('#setup-apply');
   button.disabled = true;
@@ -1444,14 +1625,16 @@ async function applySetup() {
     const res = await api('setup', { method: 'POST', body: JSON.stringify({ channels: channels }) });
     cfg = res.config;
     closeSetup();
-    renderAll();
     await refresh();
+    renderAll();
     toast('已应用：管理 ' + channels.length + ' 个风扇通道');
   } catch (err) {
     toast(err.message, true);
   } finally {
     setupState.busy = false;
-    button.disabled = false;
+    if (!$('#setup').classList.contains('hidden')) {
+      renderSetup();
+    }
   }
 }
 

@@ -174,6 +174,8 @@ main { max-width: 1180px; margin: 0 auto; padding: 20px; display: grid; gap: 18p
 .source-temp { font-size: 26px; font-weight: 650; margin: 6px 0 0; letter-spacing: -.5px; }
 .source-temp small { font-size: 13px; font-weight: 500; color: var(--muted); margin-left: 2px; }
 .source-detail { font-size: 11.5px; color: var(--muted); margin: 2px 0 0; word-break: break-all; }
+.source-actions { margin: 8px 0 0; }
+.btn.btn-sm { padding: 4px 9px; font-size: 11.5px; }
 
 .disks { margin-top: 12px; display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; }
 .disk {
@@ -345,12 +347,11 @@ input[type="range"] { width: 100%; accent-color: var(--accent); margin: 0; }
   z-index: 60;
   /* Leave the sticky top bar (z-index 70) and the floating #alert (76px,
      z-index 90) unobstructed. */
-  padding-top: 136px;
+  padding: 136px 20px 20px;
   box-sizing: border-box;
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 20px;
   background: rgba(8, 12, 20, .55);
   backdrop-filter: blur(2px);
 }

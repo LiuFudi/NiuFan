@@ -15,7 +15,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APPDEST="${TRIM_APPDEST:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 PKGETC="${TRIM_PKGETC:-${APPDEST}/etc}"
 PKGVAR="${TRIM_PKGVAR:-${APPDEST}/var}"
-LOG="${TRIM_TEMP_LOGFILE:-${PKGVAR}/install.log}"
+LOG="${PKGVAR}/install.log"
+TEMP_LOG="${TRIM_TEMP_LOGFILE:-}"
 PYTHON="$(command -v python3 || echo /usr/bin/python3)"
 DAEMON="${APPDEST}/server/fancontrold.py"
 
@@ -23,6 +24,9 @@ mkdir -p "$PKGETC" "$PKGVAR" 2>/dev/null
 
 fail() {
     echo "NiuFan: $1" >> "$LOG" 2>/dev/null
+    if [ -n "$TEMP_LOG" ]; then
+        echo "NiuFan: $1" >> "$TEMP_LOG" 2>/dev/null
+    fi
     exit 1
 }
 
@@ -36,7 +40,7 @@ modprobe nct6775 2>/dev/null || true
 modprobe drivetemp 2>/dev/null || true
 
 # An existing configuration always wins, including across reinstalls.
-"$PYTHON" "$DAEMON" init-config --appdest "$APPDEST" --etc "$PKGETC" >> "$LOG" 2>&1 \
+"$PYTHON" "$DAEMON" init-config --appdest "$APPDEST" --etc "$PKGETC" --var "$PKGVAR" >> "$LOG" 2>&1 \
     || fail "could not create the default configuration"
 
 exit 0

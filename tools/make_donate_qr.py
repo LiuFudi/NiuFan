@@ -12,10 +12,8 @@ codes.  A file under ``app/ui/images/`` can be replaced inside the .fpk -- or
 in an already installed copy of the app -- without touching a line of code;
 inlining them as data URIs makes that a source change followed by a rebuild.
 
-The originals live outside the source tree.  The default location is
-``/vol1/1000/软件开发/收款码`` and can be overridden with ``NIUFAN_QR_DIR`` or
-the second command-line argument.  The generated module is committed, so a
-plain checkout still builds when that external directory is unavailable.
+Set NIUFAN_QR_DIR or pass the directory as the second argument to regenerate
+the module. Without a source directory, keep the committed module unchanged.
 
 Usage:  python3 tools/make_donate_qr.py [repo-root] [qr-source-dir]
 """
@@ -33,7 +31,6 @@ IMAGES = {
     "alipay": ("支付宝.jpg", "alipay.jpg", "alipay.png"),
 }
 
-DEFAULT_SOURCE_DIR = "/vol1/1000/软件开发/收款码"
 OUTPUT = os.path.join("package", "app", "ui", "donate-qr.js")
 
 MIME = {
@@ -92,30 +89,22 @@ def build(source_dir):
 
 
 def main(argv):
-    if len(argv) > 2:
-        root = os.path.abspath(argv[1])
-        source_dir = os.path.abspath(argv[2])
-    elif len(argv) > 1:
-        root = os.path.abspath(argv[1])
-        source_dir = os.path.abspath(
-            os.environ.get("NIUFAN_QR_DIR", DEFAULT_SOURCE_DIR))
-    else:
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        source_dir = os.path.abspath(
-            os.environ.get("NIUFAN_QR_DIR", DEFAULT_SOURCE_DIR))
-
+    root = (os.path.abspath(argv[1]) if len(argv) > 1 else
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    source_dir = argv[2] if len(argv) > 2 else os.environ.get("NIUFAN_QR_DIR")
+    target = os.path.join(root, OUTPUT)
     try:
-        text = build(source_dir)
-    except OSError as exc:
-        target = os.path.join(root, OUTPUT)
+        if not source_dir:
+            raise OSError("no source configured")
+        text = build(os.path.abspath(source_dir))
+    except OSError:
         if os.path.isfile(target):
-            print("make_donate_qr: external source unavailable (%s); "
-                  "keeping committed %s" % (exc, OUTPUT))
+            print("make_donate_qr: keeping committed %s" % OUTPUT)
             return 0
-        sys.stderr.write("make_donate_qr: %s\n" % exc)
+        sys.stderr.write("make_donate_qr: provide a readable QR directory "
+                         "as an argument or via NIUFAN_QR_DIR\n")
         return 1
 
-    target = os.path.join(root, OUTPUT)
     try:
         with open(target, "r", encoding="utf-8") as handle:
             if handle.read() == text:

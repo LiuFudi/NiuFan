@@ -50,7 +50,7 @@ essentials: **temperature sources + control curves + persisted configuration**.
 | 🔀 **Max-of-many** | A fan can bind several sources and follows the hottest one |
 | 🐢 **Hysteresis** | The fan only slows down after the temperature drops far enough, avoiding constant ramping |
 | 💾 **Disk friendly** | Disks are polled on their own (longer) interval to avoid waking sleeping drives; the `smartctl` path uses `-n standby` and never spins a disk up |
-| 🛡️ **Fail-safe** | If every source fails, the fan goes to a configurable safe duty and the UI warns you |
+| 🛡️ **Fail-safe** | If any enabled source bound to a fan fails, the curve uses the configured safe duty as a floor and the UI warns you |
 | ↩️ **Hands back safely** | Stopping or uninstalling returns the fans to the BIOS; removing a fan from the config restores that header to its pre-takeover state |
 | 🪶 **Zero dependencies** | Backend is pure Python 3 standard library, frontend is plain JS with no build step — no nodejs / python312 runtime app required |
 
@@ -204,19 +204,19 @@ cd NiuFan
 The build script runs the checks in `tools/release_checks.py` and exits non-zero on the
 first problem: the version is cross-checked in four places (manifest, the daemon's `VERSION`
 constant, the top CHANGELOG entry, the README badge); `__pycache__` / `*.pyc` / stale `.fpk`
-files are cleared; when the external QR source directory exists, the embedded module is
-regenerated, otherwise the committed `donate-qr.js` is kept. The packaging tree is checked
+files are cleared. Set `NIUFAN_QR_DIR` to regenerate the embedded module from the QR images
+in that directory. If the variable is unset or the images are unavailable, the build keeps
+the committed `donate-qr.js`. The packaging tree is checked
 for identifiers that must never move, symlinks, scaffold placeholders and host-specific
 paths. The artifact is checked for existence (`fnpack` exits 0 even when it wrote nothing),
-then its modes are normalised, the manifest `checksum` re-stamped, and the finished package
-inspected (version, checksum, modes, and the UI strings inside it). It lands in `dist/` as
+then the build normalises modes and clears user and group details in both the FPK and
+`app.tgz`. It updates the manifest `checksum` and checks the version, checksum, modes and UI
+strings in the finished package. It lands in `dist/` as
 `<appname>-<version>-<arch>-<system>.fpk`, e.g. `niufan-2.2.5-x86-fn.fpk`.
 
 The same script then builds the source package from a whitelist
 (`niufan-<version>-source.tar.gz` and `.zip`, rooted at `<appname>/`, with the version read
-back out of it), and finally removes every artifact of another version: the workspace only
-ever holds the current release, while the complete archive lives in
-`/vol1/1000/软件备份/NiuFan/`.
+back out of it). It then removes older artifacts from the workspace.
 
 Icons can be regenerated with pure Python (no imaging library needed):
 
@@ -256,7 +256,7 @@ written atomically. Hand edits are normalised on the next save.
   "interval": 3,            // control period, seconds
   "hdd_interval": 60,       // disk poll interval, seconds (raise it to wake disks less)
   "hysteresis": 3,          // °C
-  "fail_safe_duty": 255,    // duty used when every source fails
+  "fail_safe_duty": 255,    // minimum duty when any enabled bound source fails
   "sources": {
     "cpu": true,
     "gpu": false,
@@ -294,6 +294,8 @@ A small JSON API over a Unix socket, authenticated and proxied by the fnOS gatew
 | POST | `/api/config` | validate → persist atomically → apply |
 | POST | `/api/action` | `{"action":"restore-auto"}` / `{"action":"refresh-hardware"}` |
 
+Broadcom / LSI HBA readings appear under extra temperature sources. When the kernel exposes a native `mpt3sas` hwmon node, NiuFan reads it directly and deduplicates it automatically; otherwise it falls back to read-only IO Unit Page 7 ioctl sampling (IOC temperature first, then board temperature). If multiple cards share a driver, a host without a reliable `unique_id` is unavailable. A busy device may reuse a good sample for up to 60 seconds. A hard error invalidates that sample. Returning control to the BIOS disables the control loop until you turn it back on.
+
 The daemon also has standalone subcommands for troubleshooting (all need root):
 
 ```bash
@@ -307,10 +309,11 @@ python3 package/app/server/fancontrold.py run --host 127.0.0.1 --port 8099   # l
 
 | Situation | Behaviour |
 |---|---|
-| Stop / uninstall | Before exiting, the daemon writes `pwmN_enable=5` (BIOS auto) to the channels it **actually drove**; headers it never managed are left untouched |
-| Daemon killed hard | `cmd/main` runs a blanket restore when it had to `kill -9` |
+| Stop / uninstall | Normal shutdown restores the original state of the headers the daemon managed and leaves other headers untouched |
+| Daemon killed hard | After confirming the daemon has exited, stop or restart restores automatic mode or full speed only for headers recorded during this boot |
+| Boot ID unavailable | The running daemon can release headers it already controls but cannot take over new ones. Crash recovery reports an error and keeps the record for retry. It discards the record without touching fans only after confirming a reboot |
 | Fan removed from config | That header is restored to its **recorded pre-takeover state** (enable + duty) |
-| All sources fail | Fan goes to `fail_safe_duty` (full speed by default) and the UI warns |
+| An enabled bound source fails | Curve duty stays at or above `fail_safe_duty` (full speed by default) and the UI warns |
 | Non-administrator | The server checks the gateway's `X-Trim-Isadmin` header and returns `403` unless it is true (fail-closed) |
 | Other local accounts | The app socket is `0600 root:root` — the gateway cannot be bypassed; access control stays with fnOS login |
 | Path traversal | Static file serving validates the resolved path stays inside the UI directory |
@@ -363,7 +366,7 @@ sudo appcenter-cli start niufan
 <details>
 <summary><b>RPM reads fine but changing PWM does nothing</b></summary>
 
-Run **Hardware detection → Active probe**: it measures each header at ~30 % and 100 % duty
+Run **Hardware detection → Active probe**: it measures each header at 100 % and then 0 % duty
 and, when a header reports a fan but ignores the duty cycle, it lists the reason directly.
 
 | Finding | What to do |

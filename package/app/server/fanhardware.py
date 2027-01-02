@@ -24,13 +24,23 @@ value can hand fan control back to the BIOS or disable it altogether.
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import glob
 import json
 import os
+import platform
 import re
 import shutil
+import struct
 import subprocess
+import threading
 import time
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
 
 import hardwareid
 
@@ -127,7 +137,7 @@ PROFILES = (
     ControllerProfile(
         key="nct6775",
         label="Nuvoton NCT6106 / 6116 / 6775 / 6776 / 6779 / 679x",
-        prefixes=("nct6106", "nct6775", "nct6776", "nct6779", "nct6791", "nct6792",
+        prefixes=("nct6106", "nct6116", "nct6775", "nct6776", "nct6779", "nct6791", "nct6792",
                   "nct6793", "nct6795", "nct6796", "nct6797", "nct6798", "nct6799"),
         manual=1,          # manual mode
         auto=5,            # Smart Fan IV, the best automatic mode on these chips
@@ -149,7 +159,7 @@ PROFILES = (
     ControllerProfile(
         key="it87",
         label="ITE IT87xx",
-        prefixes=("it87", "it8603", "it8613", "it8620", "it8623", "it8628",
+        prefixes=("it87", "it8603", "it8613", "it8620", "it8622", "it8623", "it8628",
                   "it8689",
                   "it8712", "it8716", "it8718", "it8720", "it8721", "it8726",
                   "it8728", "it8732", "it8758", "it8771", "it8772", "it8781",
@@ -182,18 +192,19 @@ PROFILES = (
     ControllerProfile(
         key="f71882fg",
         label="Fintek F718xx / F8000",
-        prefixes=("f71808e", "f71808a", "f71858fg", "f71862fg", "f71863fg",
-                  "f71868a", "f71869",
-                  "f71869a", "f71882fg", "f71883fg", "f71889fg", "f71889ed", "f71889a",
-                  "f8000", "f81768d", "f81801u", "f81865f", "f81866a"),
+        prefixes=("f71808e", "f71808a", "f71858fg", "f71858ad", "f71862fg",
+                  "f71863fg", "f71868a", "f71869",
+                  "f71869a", "f71882fg", "f71883fg", "f71889fg", "f71889ed",
+                  "f71889a", "f8000", "f81768d", "f81801u", "f81865f",
+                  "f81866a", "f81966", "f81968"),
         manual=1,
         auto=2,            # 3 = thermostat mode, F8000 duty-cycle only
         modules=("f71882fg",),
     ),
     ControllerProfile(
         key="f71805f",
-        label="Fintek F71805F / F71872F",
-        prefixes=("f71805f", "f71872f"),
+        label="Fintek F71805F / F71806F / F71872F",
+        prefixes=("f71805f", "f71806f", "f71872f"),
         manual=1, auto=2,
         modules=("f71805f",),
     ),
@@ -268,6 +279,7 @@ _FAN_INPUT = re.compile(r"fan(\d+)_input$")
 
 _HARDWARE_INVENTORY = None
 _ACTIVE_CONTROLLER = None
+_IDENTITY_LOCK = threading.RLock()
 
 _KERNEL_CONFLICT = re.compile(
     r"(?:ACPI.*(?:resource|region).*(?:conflict|busy|already in use)|"
@@ -296,7 +308,17 @@ def kernel_conflict_status(limit=20):
         pass
     if not text:
         for path in ("/var/log/kern.log", "/var/log/messages"):
-            text = read_text(path, limit=262144)
+            try:
+                with open(path, "rb") as handle:
+                    handle.seek(0, os.SEEK_END)
+                    size = handle.tell()
+                    if size > 262144:
+                        handle.seek(-262144, os.SEEK_END)
+                    else:
+                        handle.seek(0)
+                    text = handle.read(262144).decode("utf-8", "replace").strip()
+            except OSError:
+                text = None
             if text:
                 source = path
                 break
@@ -345,6 +367,8 @@ def hwmon_controller():
         profile = profile_for(name)
         if profile is not None:
             return path, name, profile
+        if name in CLAIMED_DRIVERS:
+            continue
         if fallback is None and has_pwm_attribute(path):
             fallback = (path, name, GENERIC_PROFILE)
     if fallback is not None:
@@ -380,6 +404,9 @@ class RawControllerSource:
         self.identity = identity
         self.profile = profile
         self.backend = None
+        # Index, bank and data ports form one transaction, including status reads.
+        self._io_lock = threading.Lock()
+        self._closed = False
         self.last_error = None
         self.controllable = bool(
             identity.raw_kind in ("nct6775", "it87", "it8613")
@@ -391,6 +418,8 @@ class RawControllerSource:
                                   self.identity.config_port)
 
     def _open(self):
+        if self._closed:
+            raise OSError("fan controller has been closed")
         if self.backend is not None:
             return self.backend
         if not self.controllable:
@@ -403,34 +432,48 @@ class RawControllerSource:
             raise
         return self.backend
 
+    def _safe_read(self, method, index):
+        with self._io_lock:
+            if self._closed:
+                return None
+            try:
+                return getattr(self._open(), method)(index)
+            except OSError as exc:
+                self.last_error = str(exc)
+                return None
+
     def read_rpm(self, index):
-        return self._open().read_rpm(index)
+        return self._safe_read("read_rpm", index)
 
     def read_duty(self, index):
-        return self._open().read_duty(index)
+        return self._safe_read("read_duty", index)
 
     def read_enable(self, index):
-        return self._open().read_enable(index)
+        return self._safe_read("read_enable", index)
 
     def read_mode(self, index):
-        return self._open().read_mode(index)
+        return self._safe_read("read_mode", index)
 
     def read_temp_sel(self, index):
-        return self._open().read_temp_sel(index)
+        return self._safe_read("read_temp_sel", index)
 
     def read_temp_sel_label(self, index):
-        return self._open().read_temp_sel_label(index)
+        return self._safe_read("read_temp_sel_label", index)
 
     def write_duty(self, index, duty):
-        return self._open().write_duty(index, duty)
+        with self._io_lock:
+            return self._open().write_duty(index, duty)
 
     def write_enable(self, index, enable):
-        return self._open().write_enable(index, enable)
+        with self._io_lock:
+            return self._open().write_enable(index, enable)
 
     def close(self):
-        if self.backend is not None:
-            self.backend.close()
-            self.backend = None
+        with self._io_lock:
+            self._closed = True
+            if self.backend is not None:
+                self.backend.close()
+                self.backend = None
 
     def as_dict(self):
         return self.identity.to_dict()
@@ -442,65 +485,70 @@ class RawControllerSource:
 def refresh_hardware_identity(log=None, force=False, include_superio=None):
     """Collect active IDs and select a raw fallback when hwmon is empty."""
     global _HARDWARE_INVENTORY, _ACTIVE_CONTROLLER
-    current, _name, _profile = hwmon_controller()
-    if include_superio is None:
-        include_superio = current is None
-    if (_HARDWARE_INVENTORY is not None and not force
-            and not include_superio
-            and not (current is None and _ACTIVE_CONTROLLER is None)):
-        return _HARDWARE_INVENTORY
+    with _IDENTITY_LOCK:
+        current, _name, _profile = hwmon_controller()
+        if include_superio is None:
+            include_superio = current is None
+        if (_HARDWARE_INVENTORY is not None and not force
+                and (not include_superio or _ACTIVE_CONTROLLER is not None)
+                and not (current is None and _ACTIVE_CONTROLLER is None)):
+            return _HARDWARE_INVENTORY
 
-    close_active_controller()
-    inventory = hardwareid.identify_hardware(include_superio=include_superio)
-    _HARDWARE_INVENTORY = inventory
-    identity = hardwareid.select_controller(inventory)
-    _ACTIVE_CONTROLLER = None
-    if identity is not None:
-        profile = profile_by_key(identity.profile_key)
-        if profile is not None:
-            _ACTIVE_CONTROLLER = RawControllerSource(identity, profile)
-            if log:
-                log("active hardware identification: %s %s at %s"
-                    % (identity.vendor, identity.model,
-                       identity.io_base or "unknown I/O"))
-    problems = inventory.get("superio", {}).get("problems") or []
-    if log:
-        for problem in problems:
-            log("hardware probe: %s" % problem)
-        conflicts = kernel_conflict_lines()
-        for line in conflicts:
-            log("kernel SuperIO resource conflict: %s" % line)
-        if conflicts:
-            log("kernel SuperIO conflicts detected; raw-superio control will "
-                "reassert manual mode periodically (at least every 30s)")
-    return inventory
+        close_active_controller()
+        inventory = hardwareid.identify_hardware(include_superio=include_superio)
+        _HARDWARE_INVENTORY = inventory
+        identity = hardwareid.select_controller(inventory)
+        _ACTIVE_CONTROLLER = None
+        if identity is not None:
+            profile = profile_by_key(identity.profile_key)
+            if profile is not None:
+                _ACTIVE_CONTROLLER = RawControllerSource(identity, profile)
+                if log:
+                    log("active hardware identification: %s %s at %s"
+                        % (identity.vendor, identity.model,
+                           identity.io_base or "unknown I/O"))
+        problems = inventory.get("superio", {}).get("problems") or []
+        if log:
+            for problem in problems:
+                log("hardware probe: %s" % problem)
+            conflicts = kernel_conflict_lines()
+            for line in conflicts:
+                log("kernel SuperIO resource conflict: %s" % line)
+            if conflicts:
+                log("kernel SuperIO conflicts detected; raw-superio control will "
+                    "reassert manual mode periodically (at least every 30s)")
+        return inventory
 
 
 def hardware_identity():
-    return _ACTIVE_CONTROLLER
+    with _IDENTITY_LOCK:
+        return _ACTIVE_CONTROLLER
 
 
 def hardware_inventory():
-    if _HARDWARE_INVENTORY is None:
-        refresh_hardware_identity()
-    return hardwareid.public_inventory(_HARDWARE_INVENTORY)
+    with _IDENTITY_LOCK:
+        if _HARDWARE_INVENTORY is None:
+            refresh_hardware_identity()
+        return hardwareid.public_inventory(_HARDWARE_INVENTORY)
 
 
 def close_active_controller():
     global _ACTIVE_CONTROLLER
-    if _ACTIVE_CONTROLLER is not None:
-        try:
-            _ACTIVE_CONTROLLER.close()
-        except OSError:
-            pass
-        _ACTIVE_CONTROLLER = None
+    with _IDENTITY_LOCK:
+        if _ACTIVE_CONTROLLER is not None:
+            try:
+                _ACTIVE_CONTROLLER.close()
+            except OSError:
+                pass
+            _ACTIVE_CONTROLLER = None
 
 
 def reset_hardware_identity():
     """Forget both the active controller and the cached inventory snapshot."""
     global _HARDWARE_INVENTORY
-    close_active_controller()
-    _HARDWARE_INVENTORY = None
+    with _IDENTITY_LOCK:
+        close_active_controller()
+        _HARDWARE_INVENTORY = None
 
 
 def find_controller(preference="auto"):
@@ -528,13 +576,14 @@ def find_controller(preference="auto"):
     tp_path, tp_name, tp_profile = third_party_controller()
     if tp_path is not None:
         return tp_path, tp_name, tp_profile
-    refresh_hardware_identity(
-        force=preference == "software",
-        include_superio=preference == "software" or path is None)
-    if _ACTIVE_CONTROLLER is not None and (
-            preference == "software" or _ACTIVE_CONTROLLER.controllable):
-        return (_ACTIVE_CONTROLLER, _ACTIVE_CONTROLLER.identity.model,
-                _ACTIVE_CONTROLLER.profile)
+    with _IDENTITY_LOCK:
+        refresh_hardware_identity(
+            force=False,
+            include_superio=preference == "software" or path is None)
+        active = _ACTIVE_CONTROLLER
+        if active is not None and (
+                preference == "software" or active.controllable):
+            return (active, active.identity.model, active.profile)
     return None, None, None
 
 
@@ -587,26 +636,33 @@ def ensure_modules(log=None, preference="auto"):
         return notes
     if hwmon_controller()[0] is None:
         refresh_hardware_identity(log)
-        resource_conflicts = [
-            line for line in kernel_conflict_lines()
-            if re.search(r"ACPI|resource|region|conflict|busy|already in use",
-                         line, re.I)
-        ]
         for module in CANDIDATE_MODULES:
+            if preference == "fnos" and module == "qnap8528":
+                continue
             if os.path.isdir("/sys/module/%s" % module):
                 continue
             loaded = load_module(module, log)
-            if not loaded and module == "it87" and resource_conflicts:
-                if log:
-                    log("retrying it87 with ignore_resource_conflict=1")
-                loaded = load_module(
-                    module, log, ("ignore_resource_conflict=1",))
+            if not loaded and module == "it87":
+                # Re-read kernel log after the first modprobe attempt so a
+                # fresh-boot ACPI conflict emitted by this attempt is seen.
+                resource_conflicts = [
+                    line for line in kernel_conflict_lines()
+                    if re.search(r"ACPI|resource|region|conflict|busy|already in use",
+                                 line, re.I)
+                ]
+                if resource_conflicts:
+                    if log:
+                        log("retrying it87 with ignore_resource_conflict=1")
+                    loaded = load_module(
+                        module, log, ("ignore_resource_conflict=1",))
             if loaded:
                 notes.append(module)
-                candidate = find_controller(preference)[0]
-                if (candidate is not None
-                        and not (isinstance(candidate, RawControllerSource)
-                                 and not candidate.controllable)):
+                # Stop once a kernel hwmon controller actually bound; do not
+                # let a raw-superio fallback preempt remaining kernel drivers.
+                hw_path, _hw_name, hw_profile = hwmon_controller()
+                if hw_path is not None and not (
+                        preference == "fnos" and hw_profile is not None
+                        and hw_profile.software_driver):
                     break
     load_module("drivetemp", log)
     return notes
@@ -655,11 +711,10 @@ class FanChannel:
 
     @property
     def duty(self):
-        """Current PWM duty 0-255 in hwmon convention.
+        """Current PWM duty 0-255 in hwmon convention (0 = stopped, 255 = full).
 
-        qnap8528's register runs backwards (0 = full speed, 255 = slowest), so
-        the value is inverted here to keep every caller on 0 = stopped,
-        255 = full speed.
+        When a profile sets ``invert_pwm=True``, invert the register reading
+        here so every caller stays on the standard 0..255 convention.
         """
         if self.transport is not None:
             value = self.transport.read_duty(self.index)
@@ -836,9 +891,25 @@ def restore_channel(channel, snapshot=None, log=None):
     if snapshot is not None:
         enable, duty = snapshot
         if duty is not None:
-            channel.write_duty(max(0, min(255, int(duty))))
+            duty = max(0, min(255, int(duty)))
         if enable is not None:
-            channel.write_enable(int(enable))
+            enable = int(enable)
+        if enable is not None and enable == channel.profile.manual:
+            # Drivers such as it87 reject pwmN writes until manual mode is set.
+            channel.write_enable(enable)
+            if duty is not None:
+                channel.write_duty(duty)
+        elif enable is not None:
+            if duty is not None:
+                try:
+                    channel.write_duty(duty)
+                except OSError:
+                    # Do not let a rejected duty write block handing control
+                    # back to the original non-manual enable mode.
+                    pass
+            channel.write_enable(enable)
+        elif duty is not None:
+            channel.write_duty(duty)
         if duty is not None or enable is not None:
             # A controller without pwmN_enable (qnap8528) still has a duty to
             # restore; returning here keeps us from escalating to full speed.
@@ -851,15 +922,16 @@ def restore_channel(channel, snapshot=None, log=None):
         if log:
             log("fan%d: automatic mode unavailable (%s), using full speed instead"
                 % (channel.index, exc))
-    channel.write_enable(channel.profile.manual)
+    if channel.enable_supported:
+        channel.write_enable(channel.profile.manual)
     channel.write_duty(255)
     return "full speed (last resort)"
 
 
-def restore_all_to_auto(log=None):
+def restore_all_to_auto(log=None, channels=None):
     """Emergency sweep: hand every controllable header back to a safe state."""
     restored = []
-    for channel in fan_channels():
+    for channel in (fan_channels() if channels is None else channels):
         if not channel.controllable:
             continue
         try:
@@ -880,7 +952,20 @@ def restore_all_to_auto(log=None):
 PROBE_DUTIES = (76, 255)
 
 
-def _sample_steady(channel, duration, sample=0.3):
+def _wait_interruptible(duration, stop_event=None):
+    """Sleep for ``duration`` seconds unless ``stop_event`` is set.
+
+    Returns True when interrupted by ``stop_event``.
+    """
+    if duration <= 0:
+        return bool(stop_event is not None and stop_event.is_set())
+    if stop_event is not None:
+        return bool(stop_event.wait(duration))
+    time.sleep(duration)
+    return False
+
+
+def _sample_steady(channel, duration, sample=0.3, stop_event=None):
     """Median tach reading over ``duration`` seconds.
 
     Taking the peak captured the speed the fan was coming *from* while it
@@ -889,9 +974,11 @@ def _sample_steady(channel, duration, sample=0.3):
     now.
     """
     values = []
-    deadline = time.time() + duration
-    while time.time() < deadline:
-        time.sleep(sample)
+    deadline = time.monotonic() + duration
+    while time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+        if _wait_interruptible(min(sample, max(0.0, remaining)), stop_event):
+            break
         value = channel.rpm
         if value is not None:
             values.append(value)
@@ -984,7 +1071,8 @@ PROBE_HIGH_DUTY = 255
 
 def probe_channels(channels, log=None, low_duty=PROBE_LOW_DUTY,
                    high_duty=PROBE_HIGH_DUTY, high_settle=2.5,
-                   low_settle=3.5, window=1.2):
+                   low_settle=3.5, window=1.2, before_write=None,
+                   after_restore=None, stop_event=None):
     """Two-point calibration: measure RPM at full duty and at a low duty.
 
     A stopped fan reads 0 RPM whether or not one is plugged in, so passive
@@ -1003,6 +1091,8 @@ def probe_channels(channels, log=None, low_duty=PROBE_LOW_DUTY,
     """
     results = []
     for channel in channels:
+        if stop_event is not None and stop_event.is_set():
+            break
         settle = getattr(channel.profile, "probe_settle", None)
         channel_high_settle = settle if settle else high_settle
         channel_low_settle = settle if settle else low_settle
@@ -1031,6 +1121,8 @@ def probe_channels(channels, log=None, low_duty=PROBE_LOW_DUTY,
             "error": None,
         }
         if channel.controllable:
+            if before_write:
+                before_write(channel, snapshot)
             try:
                 # point 1: full speed, capturing whether each write is accepted
                 if channel.enable_supported:
@@ -1054,17 +1146,20 @@ def probe_channels(channels, log=None, low_duty=PROBE_LOW_DUTY,
                     entry["pwm_writable"] = False
                     entry["error"] = entry["error"] or str(exc)
 
-                time.sleep(channel_high_settle)
-                entry["rpm_high"] = _sample_steady(channel, window)
+                if not _wait_interruptible(channel_high_settle, stop_event):
+                    entry["rpm_high"] = _sample_steady(
+                        channel, window, stop_event=stop_event)
 
-                # point 2: only worth doing when something actually spins
-                if entry["rpm_high"]:
-                    try:
-                        channel.write_duty(low_duty)
-                    except OSError:
-                        pass
-                    time.sleep(channel_low_settle)
-                    entry["rpm_low"] = _sample_steady(channel, window)
+                    # point 2: only worth doing when something actually spins
+                    if (entry["rpm_high"]
+                            and not (stop_event is not None and stop_event.is_set())):
+                        try:
+                            channel.write_duty(low_duty)
+                        except OSError:
+                            pass
+                        if not _wait_interruptible(channel_low_settle, stop_event):
+                            entry["rpm_low"] = _sample_steady(
+                                channel, window, stop_event=stop_event)
             except OSError as exc:
                 entry["error"] = entry["error"] or str(exc)
             finally:
@@ -1075,6 +1170,13 @@ def probe_channels(channels, log=None, low_duty=PROBE_LOW_DUTY,
                     if log:
                         log("fan%d: could not restore after probe: %s"
                             % (channel.index, exc))
+                    # Never leave a failed calibration at the low test duty.
+                    restore_channel(channel, None, log)
+                if after_restore:
+                    after_restore(channel)
+
+        if stop_event is not None and stop_event.is_set():
+            break
 
         seen = [v for v in (entry["rpm_before"], entry["rpm_low"],
                             entry["rpm_high"]) if v is not None]
@@ -1127,15 +1229,17 @@ def _max_temp_in(hwmon, pattern="temp*_input"):
 
 
 def _labelled_temp(hwmon, wanted):
-    """Return the temperature whose ``*_label`` matches one of ``wanted``."""
-    for path in glob.glob(os.path.join(hwmon, "temp*_label")):
+    """Return the highest-priority temperature whose ``*_label`` matches ``wanted``."""
+    entries = []
+    for path in sorted(glob.glob(os.path.join(hwmon, "temp*_label"))):
         label = (read_text(path) or "").strip().lower()
-        if not label:
-            continue
-        for candidate in wanted:
+        if label:
+            entries.append((label, path))
+    for candidate in wanted:
+        for label, path in entries:
             if candidate in label:
                 value = read_int(path.replace("_label", "_input"))
-                if value is not None:
+                if value is not None and 0 < value <= 150000:
                     return value
     return None
 
@@ -1202,16 +1306,16 @@ def read_cpu():
         if (read_text(os.path.join(zone, "type")) or "") != "x86_pkg_temp":
             continue
         value = read_int(os.path.join(zone, "temp"))
-        if value:
+        if value is not None and 0 < value <= 150000:
             return value / 1000.0, "x86_pkg_temp (thermal zone)"
 
-    hwmon = find_controller()[0]
+    hwmon = hwmon_controller()[0]
     if isinstance(hwmon, str) and hwmon.startswith("/sys/"):
-        for path in glob.glob(os.path.join(hwmon, "temp*_label")):
+        for path in sorted(glob.glob(os.path.join(hwmon, "temp*_label"))):
             if "peci agent 0" not in (read_text(path) or "").lower():
                 continue
             value = read_int(path.replace("_label", "_input"))
-            if value:
+            if value is not None and 0 < value <= 150000:
                 return value / 1000.0, "PECI Agent 0 (fan controller)"
     return None, None
 
@@ -1301,8 +1405,8 @@ class NvidiaGpuSensor(GpuSensor):
         self._read_at = 0.0
 
     def temperature(self):
-        now = time.time()
-        if now - self._read_at < self.CACHE_SECONDS:
+        now = time.monotonic()
+        if self._read_at > 0.0 and now - self._read_at < self.CACHE_SECONDS:
             return self.current
         self._read_at = now
         exe = shutil.which("nvidia-smi")
@@ -1467,18 +1571,965 @@ def _aux_label(chip, kind, label, index):
     return "%s %s" % (chip, name or ("temp%d" % index))
 
 
-def list_aux_sensors():
-    """Motherboard, DIMM and other leftover hwmon temperature inputs.
+# -- Broadcom / LSI Fusion-MPT HBA sensors (mpt3sas / mpt2sas) -------------- #
 
-    Everything no dedicated source already covers, minus the inputs that read
-    absurd values.  Each becomes its own switchable source, so the user picks
-    whatever is actually wired up on their particular board.
+#: SCSI host drivers whose IOC temperature is exposed via MPI2 IO Unit Page 7
+#: rather than hwmon, mapped to their read-only control character device.
+MPT_HBA_DEVICES = {
+    "mpt3sas": "/dev/mpt3ctl",
+    "mpt2sas": "/dev/mpt2ctl",
+}
+
+#: MPI2 configuration request constants (drivers/scsi/mpt3sas/mpi/mpi2_cnfg.h).
+_MPI2_FUNCTION_CONFIG = 0x04
+_MPI2_CONFIG_ACTION_PAGE_HEADER = 0x00
+_MPI2_CONFIG_ACTION_PAGE_READ_CURRENT = 0x01
+_MPI2_CONFIG_PAGETYPE_IO_UNIT = 0x00
+_MPI2_IO_UNIT_PAGE_7 = 0x07
+_MPI2_IOCSTATUS_MASK = 0x7FFF
+_MPI2_IOCSTATUS_CONFIG_INVALID_PAGE = 0x0022
+
+#: Temperature unit encodings in MPI2_CONFIG_PAGE_IO_UNIT_7.
+_MPI2_TEMP_NOT_PRESENT = 0
+_MPI2_TEMP_FAHRENHEIT = 1
+_MPI2_TEMP_CELSIUS = 2
+
+#: Filter implausible samples separately from motherboard thermistors.
+#: These bounds are not the operating limits of the IOC or the board.
+MPT_MIN_PLAUSIBLE_C = 5.0
+MPT_MAX_PLAUSIBLE_C = 125.0
+
+#: Byte size of MPI2_CONFIG_REQUEST up to (excluding) PageBufferSGE (7 DWORDs).
+_MPI2_CONFIG_REQUEST_BYTES = 28
+_MPI2_CONFIG_REPLY_BYTES = 64
+_SCSI_HOST_GLOB = "/sys/class/scsi_host/host*"
+_SCSI_HOST_INDEX = re.compile(r"host(\d+)$")
+_PCI_PATH_ADDRESS = re.compile(
+    r"/([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f])(?:/|$)"
+)
+#: Architectures whose Linux ioctl encoding differs from asm-generic/ioctl.h
+#: (different _IOC_SIZEBITS / _IOC_DIRSHIFT / _IOC_READ|_IOC_WRITE bits).
+_NON_GENERIC_IOCTL_ARCH_PREFIXES = ("ppc", "powerpc", "mips", "sparc", "alpha")
+#: Errnos indicating a transient busy/recovery state rather than a hard fault.
+#: Includes ETIME, which mpt3sas_wait_for_ioc() returns while the driver is
+#: still initializing an IOC.
+_MPT_TRANSIENT_ERRNOS = frozenset(
+    code for code in (
+        errno.EAGAIN,
+        getattr(errno, "EWOULDBLOCK", errno.EAGAIN),
+        errno.EBUSY,
+        errno.EINTR,
+        getattr(errno, "ETIME", None),
+    ) if code is not None
+)
+#: Errnos where mpt3sas_ctl.c indicates a command timeout (triggers kernel
+#: FORCE_BIG_HAMMER hard reset) or ABI/pointer fault.  These trip a permanent
+#: circuit breaker so UI/control polling can never repeatedly reset an HBA.
+_MPT_FATAL_ERRNOS = frozenset({
+    errno.ENODATA,
+    errno.EFAULT,
+})
+
+#: Process-wide singleton registry for Fusion-MPT HBA sensors and tripped IOCs.
+_MPT_REGISTRY_LOCK = threading.Lock()
+_MPT_SENSOR_REGISTRY = {}
+_MPT_IOC_DISABLED = {}
+
+
+def reset_hba_circuit_breaker(sensor_id=None):
+    """Manually clear tripped MPT HBA circuit breaker state.
+
+    When ``sensor_id`` is given, only that sensor (and its IOC key) is reset;
+    otherwise all registered HBA sensors are re-armed for probing.
     """
-    found = []
-    for path, chip in hwmon_nodes():
-        if chip in CLAIMED_DRIVERS:
+    with _MPT_REGISTRY_LOCK:
+        sensors = list(_MPT_SENSOR_REGISTRY.values())
+    count = 0
+    for sensor in sensors:
+        if sensor_id is not None and sensor.id != sensor_id:
             continue
-        instance = _chip_instance(path, chip)
+        if sensor.reset_circuit_breaker(force=(sensor_id is not None)):
+            count += 1
+    if sensor_id is None:
+        with _MPT_REGISTRY_LOCK:
+            _MPT_IOC_DISABLED.clear()
+    return count
+
+
+def _reset_hba_registry(clear=False):
+    """Internal helper to clear circuit-breaker/registry state in tests."""
+    with _MPT_REGISTRY_LOCK:
+        _MPT_IOC_DISABLED.clear()
+        if clear:
+            _MPT_SENSOR_REGISTRY.clear()
+
+
+class _MptIoctlHeader(ctypes.Structure):
+    _fields_ = [
+        ("ioc_number", ctypes.c_uint32),
+        ("port_number", ctypes.c_uint32),
+        ("max_data_size", ctypes.c_uint32),
+    ]
+
+
+class _MptIoctlCommand(ctypes.Structure):
+    """Layout of ``struct mpt3_ioctl_command`` (identical for mpt2sas)."""
+
+    _fields_ = [
+        ("hdr", _MptIoctlHeader),
+        ("timeout", ctypes.c_uint32),
+        ("reply_frame_buf_ptr", ctypes.c_void_p),
+        ("data_in_buf_ptr", ctypes.c_void_p),
+        ("data_out_buf_ptr", ctypes.c_void_p),
+        ("sense_data_ptr", ctypes.c_void_p),
+        ("max_reply_bytes", ctypes.c_uint32),
+        ("data_in_size", ctypes.c_uint32),
+        ("data_out_size", ctypes.c_uint32),
+        ("max_sense_bytes", ctypes.c_uint32),
+        ("data_sge_offset", ctypes.c_uint32),
+        ("mf", ctypes.c_uint8 * 1),
+    ]
+
+
+class _MptConfigCommand(ctypes.Structure):
+    """``struct mpt3_ioctl_command`` extended with the 28-byte Config MF."""
+
+    _fields_ = _MptIoctlCommand._fields_[:-1] + [
+        ("mf", ctypes.c_uint8 * _MPI2_CONFIG_REQUEST_BYTES),
+    ]
+
+
+def _linux_iowr(magic, nr, size):
+    """Compute a Linux ``_IOWR(magic, nr, size)`` ioctl request code."""
+    return (3 << 30) | (size << 16) | (ord(magic) << 8) | nr
+
+
+#: ``MPT3COMMAND`` / ``MPT2COMMAND``: ``_IOWR('L', 20, struct mpt3_ioctl_command)``.
+_MPT_IOCTL_COMMAND = _linux_iowr("L", 20, ctypes.sizeof(_MptIoctlCommand))
+
+
+def _mpt_ioctl_supported():
+    """Return True if this platform uses Linux generic ``_IOWR`` bit layout."""
+    if fcntl is None:
+        return False
+    arch = (platform.machine() or "").lower()
+    return not arch.startswith(_NON_GENERIC_IOCTL_ARCH_PREFIXES)
+
+
+def _decode_mpt_temp(raw, unit):
+    """Convert an MPI2 IO Unit Page 7 temperature value to Celsius, or None."""
+    if unit == _MPI2_TEMP_CELSIUS:
+        temp_c = float(raw)
+    elif unit == _MPI2_TEMP_FAHRENHEIT:
+        temp_c = round((float(raw) - 32.0) * 5.0 / 9.0, 1)
+    else:
+        return None
+    if MPT_MIN_PLAUSIBLE_C <= temp_c <= MPT_MAX_PLAUSIBLE_C:
+        return temp_c
+    return None
+
+
+class _MptReplyError(ValueError):
+    """Raised when an MPT config reply frame is empty or does not match."""
+
+
+def _parse_mpt_temp_field(data, offset):
+    """Decode one ``(int16 value, uint8 unit)`` sensor slot from Page 7.
+
+    Per Broadcom Fusion-MPT MPI 2.0/2.5/2.6 and Linux ``mpt3sas_hwmon.c``,
+    ``IOCTemperature`` and ``BoardTemperature`` are signed two's-complement
+    16-bit integers.
+    """
+    raw, unit = struct.unpack_from("<hB", data, offset)
+    if unit == _MPI2_TEMP_NOT_PRESENT:
+        return None, None
+    if unit not in (_MPI2_TEMP_FAHRENHEIT, _MPI2_TEMP_CELSIUS):
+        return None, "未知的温度单位编码（%d）" % unit
+    temp_c = _decode_mpt_temp(raw, unit)
+    if temp_c is None:
+        return None, "读数超出合理范围，按无效读数处理"
+    return temp_c, None
+
+
+def _parse_mpt_io_unit_page7(data):
+    """Extract IOC (or fallback board) temperature from IO Unit Page 7 bytes.
+
+    Returns ``(temp_c, error_reason)``.  ``IOCTemperature`` is a little-endian
+    signed int16 at offset 0x10 with its unit byte at 0x12 (0=not present,
+    1=F, 2=C); if the IOC reading is absent or invalid, fall back to
+    ``BoardTemperature`` at 0x14 / 0x16 when ``Header.PageLength`` covers it.
+    """
+    if not data or len(data) < 0x13:
+        return None, "IO Unit Page 7 数据长度不足"
+    if (data[2] != _MPI2_IO_UNIT_PAGE_7
+            or (data[3] & 0x0F) != _MPI2_CONFIG_PAGETYPE_IO_UNIT):
+        return None, "IO Unit Page 7 响应页头不匹配"
+    page_dwords = data[1]
+    if page_dwords < 5:
+        return None, "IO Unit Page 7 数据长度不足"
+    valid_len = min(len(data), page_dwords * 4)
+    if valid_len < 0x13:
+        return None, "IO Unit Page 7 数据长度不足"
+    temp_c, ioc_error = _parse_mpt_temp_field(data, 0x10)
+    if temp_c is not None:
+        return temp_c, None
+
+    board_error = None
+    if valid_len >= 0x17:
+        temp_c, board_error = _parse_mpt_temp_field(data, 0x14)
+        if temp_c is not None:
+            return temp_c, None
+
+    return None, ioc_error or board_error or "阵列卡未报告温度传感器"
+
+
+def _format_mpt_ioc_status(status):
+    if status == _MPI2_IOCSTATUS_CONFIG_INVALID_PAGE:
+        return "阵列卡固件不支持 IO Unit Page 7（IOCStatus=0x%04x）" % status
+    return "IOCStatus=0x%04x" % status
+
+
+def _mpt_config_request(fd, ioc_number, action, page_version=0,
+                        page_length=0,
+                        page_type=_MPI2_CONFIG_PAGETYPE_IO_UNIT,
+                        data_buf=None):
+    """Send one read-only MPI2_FUNCTION_CONFIG request via MPT3COMMAND.
+
+    Returns ``(ioc_status, reply_version, reply_length, reply_page_type)``.
+    Raises ``OSError`` if the ioctl itself fails, or ``_MptReplyError`` if the
+    reply frame is empty (e.g. ioctl aborted by a host reset) or mismatched.
+    """
+    if not _mpt_ioctl_supported():
+        raise OSError("当前平台不支持通用 Linux ioctl 编码")
+
+    reply_buf = ctypes.create_string_buffer(_MPI2_CONFIG_REPLY_BYTES)
+    cmd = _MptConfigCommand()
+    cmd.hdr.ioc_number = ioc_number
+    cmd.hdr.port_number = 0
+    cmd.timeout = 10
+    cmd.reply_frame_buf_ptr = ctypes.addressof(reply_buf)
+    cmd.max_reply_bytes = len(reply_buf)
+    if data_buf is not None:
+        cmd.hdr.max_data_size = len(data_buf)
+        cmd.data_in_buf_ptr = ctypes.addressof(data_buf)
+        cmd.data_in_size = len(data_buf)
+    cmd.data_sge_offset = _MPI2_CONFIG_REQUEST_BYTES // 4
+
+    # MPI2_CONFIG_REQUEST: Action @ 0x00, Function @ 0x03,
+    # Header (PageVersion, PageLength, PageNumber, PageType) @ 0x14..0x17.
+    cmd.mf[0x00] = action
+    cmd.mf[0x03] = _MPI2_FUNCTION_CONFIG
+    cmd.mf[0x14] = page_version & 0xFF
+    cmd.mf[0x15] = page_length & 0xFF
+    cmd.mf[0x16] = _MPI2_IO_UNIT_PAGE_7
+    cmd.mf[0x17] = page_type & 0xFF
+
+    fcntl.ioctl(fd, _MPT_IOCTL_COMMAND, cmd, True)
+
+    reply = reply_buf.raw
+    reply_func = reply[0x03]
+    if reply_func == 0 and reply[0x02] == 0 and reply[0x16] == 0:
+        raise _MptReplyError("IO Unit Page 7 响应为空（控制器可能已复位）")
+    if reply_func != _MPI2_FUNCTION_CONFIG:
+        raise _MptReplyError(
+            "IO Unit Page 7 响应功能码不匹配（0x%02x）" % reply_func
+        )
+    ioc_status = struct.unpack_from("<H", reply, 0x0E)[0] & _MPI2_IOCSTATUS_MASK
+    reply_version = reply[0x14]
+    reply_length = reply[0x15]
+    reply_page_number = reply[0x16]
+    reply_page_type = reply[0x17]
+    if ioc_status == 0 and reply_page_number != _MPI2_IO_UNIT_PAGE_7:
+        raise _MptReplyError(
+            "IO Unit Page 7 响应页号不匹配（%d）" % reply_page_number
+        )
+    return ioc_status, reply_version, reply_length, reply_page_type
+
+
+class MptHbaSensor(AuxSensor):
+    """Broadcom / LSI Fusion-MPT HBA temperature via read-only ioctl.
+
+    The Linux ``mpt3sas`` and ``mpt2sas`` drivers do not register a hwmon
+    device, so this sensor queries MPI2 IO Unit Page 7 through ``/dev/mpt3ctl``
+    or ``/dev/mpt2ctl`` opened read-only and non-blocking.
+
+    To avoid blocking ``Controller.tick()`` or HTTP handlers behind kernel
+    ``pci_access_mutex`` waits, :meth:`temperature` is strictly non-blocking:
+    it returns the cached reading and dispatches at most one bounded background
+    worker thread per HBA when a refresh is due.
+
+    - ``errno.ENODATA`` / ``errno.EFAULT`` (command timeout triggering a kernel
+      ``FORCE_BIG_HAMMER`` hard reset, or ABI fault) permanently trips a
+      circuit breaker recorded per ``(ctl_device, ioc_number)`` until daemon
+      restart or :meth:`reset_circuit_breaker`.
+    - Transient ``EAGAIN``/``EWOULDBLOCK``/``EBUSY``/``EINTR`` keep the last
+      good reading within ``STALE_GRACE_SECONDS`` and use bounded exponential
+      backoff on ``time.monotonic()``.
+    """
+
+    CACHE_SECONDS = 10.0
+    MAX_BACKOFF_SECONDS = 300.0
+    STALE_GRACE_SECONDS = 60.0
+
+    def __init__(self, ident, ctl_device, driver, ioc_number, label,
+                 host=None, hwmon_path=None):
+        AuxSensor.__init__(
+            self, ident, hwmon_path or ctl_device, driver, "other", label
+        )
+        self.ctl_device = ctl_device
+        self.driver = driver
+        self.ioc_number = int(ioc_number) if ioc_number is not None else None
+        self.host = host
+        self.hwmon_path = hwmon_path
+        self._ioc_key = (self.ctl_device, self.ioc_number)
+        # Protects only fast in-memory state; never held across open/ioctl/close.
+        self._lock = threading.Lock()
+        self._page_header = None  # cached (page_version, page_length, page_type)
+        self._read_at = None
+        self._retry_after = self.CACHE_SECONDS
+        self._fail_count = 0
+        self._last_good = None
+        self._last_good_at = None
+        self.last_error = None
+        self.disabled_reason = None
+        self._refresh_in_flight = False
+        self._rescan_pending = False
+        self._refresh_done = threading.Event()
+        self._refresh_done.set()
+        self._worker = None
+        self._gen = 0
+
+    def _is_disabled_locked(self):
+        if self.hwmon_path:
+            return False
+        if self.ioc_number is None:
+            self.last_error = "多张阵列卡无法确定 unique_id，已停止采样以免读错设备"
+            self.current = None
+            return True
+        if self.disabled_reason:
+            self.current = None
+            self.last_error = self.disabled_reason
+            return True
+        with _MPT_REGISTRY_LOCK:
+            global_reason = _MPT_IOC_DISABLED.get(self._ioc_key)
+        if global_reason:
+            self.disabled_reason = global_reason
+            self.last_error = global_reason
+            self.current = None
+            return True
+        return False
+
+    def _trip_circuit_breaker_locked(self, reason, done_at):
+        self._page_header = None
+        self.current = None
+        self.disabled_reason = reason
+        self.last_error = reason
+        self._read_at = done_at
+        with _MPT_REGISTRY_LOCK:
+            _MPT_IOC_DISABLED[self._ioc_key] = reason
+        return None
+
+    def reset_circuit_breaker(self, force=True):
+        """Manually re-arm this sensor after a fatal circuit-breaker trip."""
+        with self._lock:
+            was_disabled = bool(self.disabled_reason)
+            with _MPT_REGISTRY_LOCK:
+                if _MPT_IOC_DISABLED.pop(self._ioc_key, None) is not None:
+                    was_disabled = True
+            needs_reset = (
+                was_disabled
+                or force
+                or self.last_error is not None
+                or (self._last_good is None and self._refresh_in_flight)
+            )
+            if not needs_reset:
+                return False
+            self._gen += 1
+            self.disabled_reason = None
+            self.last_error = None
+            self._page_header = None
+            self._fail_count = 0
+            self._retry_after = self.CACHE_SECONDS
+            self._read_at = None
+            self._last_good = None
+            self._last_good_at = None
+            self.current = None
+            return was_disabled
+
+    @staticmethod
+    def _classify_oserror(exc):
+        if exc.errno in _MPT_FATAL_ERRNOS:
+            return "fatal"
+        if exc.errno in _MPT_TRANSIENT_ERRNOS:
+            return "transient"
+        return "hard"
+
+    def _fatal_reason(self, exc):
+        if exc.errno == errno.ENODATA:
+            return ("%s 触发超时/硬件复位（ENODATA），已永久熔断以保护阵列卡与磁盘；"
+                    "需重启服务或手动重置后才会重试" % self.ctl_device)
+        if exc.errno == errno.EFAULT:
+            return ("%s ioctl ABI 故障（EFAULT），已永久熔断；"
+                    "需重启服务或手动重置后才会重试" % self.ctl_device)
+        return "%s 致命故障（%s），已永久熔断" % (
+            self.ctl_device, exc.strerror or exc)
+
+    def _read_hwmon_temp(self, hwmon_path):
+        """Read temperature from kernel ``mpt3sas`` hwmon (IOC then Board).
+
+        Returns ``(temp_c, status_kind, error)`` without touching ``/dev/mpt*``.
+        """
+        last_err = None
+        saw_input = False
+        for index in (1, 2):
+            input_path = os.path.join(hwmon_path, "temp%d_input" % index)
+            if not os.path.exists(input_path):
+                continue
+            saw_input = True
+            try:
+                with open(input_path, "r") as handle:
+                    raw = int(handle.read().strip())
+            except OSError as exc:
+                kind = self._classify_oserror(exc)
+                if kind == "transient":
+                    return None, "transient", "%s 读取忙（%s）" % (
+                        input_path, exc.strerror or exc)
+                last_err = "%s 读取失败（%s）" % (input_path, exc.strerror or exc)
+                continue
+            except ValueError:
+                last_err = "%s 读数格式无效" % input_path
+                continue
+            temp_c = round(raw / 1000.0, 1)
+            if MPT_MIN_PLAUSIBLE_C <= temp_c <= MPT_MAX_PLAUSIBLE_C:
+                return temp_c, "ok", None
+            last_err = "读数超出合理范围，按无效读数处理"
+        if not saw_input:
+            return None, "hard", "阵列卡 hwmon 未提供温度输入"
+        return None, "hard", last_err or "阵列卡未报告有效温度"
+
+    def _read_io_unit_page7(self, header):
+        """Return ``(payload_bytes, status_kind, error, new_header, clear_header)``.
+
+        Called without holding ``self._lock`` so slow kernel waits never stall
+        concurrent cached reads.
+        """
+        new_header = None
+        clear_header = False
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        fd = os.open(self.ctl_device, flags)
+        try:
+            if header is None:
+                status, version, length, page_type = _mpt_config_request(
+                    fd, self.ioc_number, _MPI2_CONFIG_ACTION_PAGE_HEADER
+                )
+                if status != 0:
+                    kind = ("unsupported"
+                            if status == _MPI2_IOCSTATUS_CONFIG_INVALID_PAGE
+                            else "hard")
+                    return None, kind, _format_mpt_ioc_status(status), None, True
+                if length < 5:
+                    return (
+                        None, "hard",
+                        "IO Unit Page 7 长度异常（%d DWORD）" % length,
+                        None, True,
+                    )
+                if (page_type & 0x0F) != _MPI2_CONFIG_PAGETYPE_IO_UNIT:
+                    return (
+                        None, "hard",
+                        "IO Unit Page 7 页类型不匹配（0x%02x）" % page_type,
+                        None, True,
+                    )
+                header = (version, length, page_type)
+                new_header = header
+
+            version, length, page_type = header
+            data_buf = ctypes.create_string_buffer(length * 4)
+            status, _ver, _len, _ptype = _mpt_config_request(
+                fd, self.ioc_number, _MPI2_CONFIG_ACTION_PAGE_READ_CURRENT,
+                page_version=version, page_length=length, page_type=page_type,
+                data_buf=data_buf,
+            )
+            if status != 0:
+                return None, "hard", _format_mpt_ioc_status(status), None, True
+            return data_buf.raw, "ok", None, new_header, False
+        except _MptReplyError as exc:
+            return None, "hard", str(exc), None, True
+        except OSError as exc:
+            kind = self._classify_oserror(exc)
+            if kind != "transient":
+                clear_header = True
+            if kind == "fatal":
+                err = self._fatal_reason(exc)
+            else:
+                err = "%s 读取失败（%s）" % (
+                    self.ctl_device, exc.strerror or exc)
+            return None, kind, err, None, clear_header
+        finally:
+            os.close(fd)
+
+    def _backoff_seconds_locked(self):
+        self._fail_count += 1
+        self._retry_after = min(
+            self.MAX_BACKOFF_SECONDS,
+            self.CACHE_SECONDS * (2 ** min(self._fail_count - 1, 5)),
+        )
+        return self._retry_after
+
+    def _apply_hard_failure_locked(self, done_at, max_backoff=False):
+        # A later busy reply must not revive a value invalidated by this failure.
+        had_good = self._last_good is not None
+        self._last_good = self._last_good_at = self._page_header = None
+        if max_backoff and not had_good:
+            self._fail_count += 1
+            self._retry_after = self.MAX_BACKOFF_SECONDS
+        else:
+            self._backoff_seconds_locked()
+        self.current = None
+        self._read_at = done_at
+        return None
+
+    def _apply_transient_busy_locked(self, done_at):
+        self._backoff_seconds_locked()
+        if (self._last_good is not None and self._last_good_at is not None
+                and 0.0 <= done_at - self._last_good_at <= self.STALE_GRACE_SECONDS):
+            self.current = self._last_good
+        else:
+            self.current = None
+        self._read_at = done_at
+        return self.current
+
+    def _cached_value_locked(self, now):
+        if self._is_disabled_locked():
+            return None
+        if self._last_good is not None and self._last_good_at is not None:
+            if 0.0 <= now - self._last_good_at <= self.STALE_GRACE_SECONDS:
+                return self.current
+            self.current = None
+            return None
+        return self.current
+
+    def _start_refresh_locked(self):
+        gen = self._gen
+        self._refresh_in_flight = True
+        self._refresh_done.clear()
+        worker = threading.Thread(
+            target=self._run_refresh,
+            args=(gen,),
+            name="mpt-%s" % self.id,
+            daemon=True,
+        )
+        self._worker = worker
+        try:
+            worker.start()
+        except RuntimeError as exc:
+            self._worker = None
+            self._refresh_in_flight = False
+            self._refresh_done.set()
+            self.last_error = "%s 后台采样线程启动失败（%s）" % (self.ctl_device, exc)
+            self._apply_hard_failure_locked(time.monotonic())
+
+    def _run_refresh(self, gen):
+        try:
+            with self._lock:
+                if self._gen != gen or self._is_disabled_locked():
+                    return
+                header = self._page_header
+                hwmon_path = self.hwmon_path
+
+            payload = None
+            kind = "hard"
+            err = None
+            new_header = None
+            clear_header = False
+            value = None
+            reason = None
+            if hwmon_path:
+                try:
+                    value, kind, err = self._read_hwmon_temp(hwmon_path)
+                    reason = err
+                except Exception as exc:
+                    kind = "hard"
+                    err = "%s 读取异常（%s）" % (hwmon_path, exc)
+                    reason = err
+            else:
+                try:
+                    (payload, kind, err,
+                     new_header, clear_header) = self._read_io_unit_page7(header)
+                except OSError as exc:
+                    kind = self._classify_oserror(exc)
+                    if kind != "transient":
+                        clear_header = True
+                    if kind == "fatal":
+                        err = self._fatal_reason(exc)
+                    else:
+                        err = "%s 无法打开（%s）" % (
+                            self.ctl_device, exc.strerror or exc)
+                except Exception as exc:
+                    kind = "hard"
+                    clear_header = True
+                    err = "%s 读取异常（%s）" % (self.ctl_device, exc)
+
+            done_at = time.monotonic()
+            if not hwmon_path and payload is not None:
+                try:
+                    value, reason = _parse_mpt_io_unit_page7(payload)
+                except Exception as exc:
+                    value = None
+                    reason = "IO Unit Page 7 解析异常（%s）" % exc
+
+            with self._lock:
+                if self._gen != gen or self._is_disabled_locked():
+                    return
+                if clear_header:
+                    self._page_header = None
+                elif new_header is not None:
+                    self._page_header = new_header
+
+                if kind == "fatal":
+                    self._trip_circuit_breaker_locked(err, done_at)
+                    return
+                if (not hwmon_path and payload is None) or (hwmon_path and kind != "ok"):
+                    self.last_error = err
+                    if kind == "transient":
+                        self._apply_transient_busy_locked(done_at)
+                    else:
+                        self._apply_hard_failure_locked(
+                            done_at, max_backoff=(kind == "unsupported")
+                        )
+                    return
+                if value is None:
+                    self.last_error = reason
+                    self._apply_hard_failure_locked(
+                        done_at,
+                        max_backoff=(reason == "阵列卡未报告温度传感器"),
+                    )
+                    return
+
+                self._fail_count = 0
+                self._retry_after = self.CACHE_SECONDS
+                self._last_good = value
+                self._last_good_at = done_at
+                self.last_error = None
+                if hwmon_path:
+                    self.disabled_reason = None
+                self.current = value
+                self._read_at = done_at
+        finally:
+            with self._lock:
+                if self._worker is threading.current_thread():
+                    self._worker = None
+                    self._refresh_in_flight = False
+                    rescan = self._rescan_pending
+                    self._rescan_pending = False
+                    if rescan and not self._is_disabled_locked():
+                        self._start_refresh_locked()
+                    else:
+                        self._refresh_done.set()
+
+    def is_warming_up(self):
+        """Return True while the very first sample is still in flight."""
+        with self._lock:
+            return (
+                self._read_at is None
+                and self._refresh_in_flight
+                and self.last_error is None
+                and not self._is_disabled_locked()
+            )
+
+    def wait_refresh(self, timeout=2.0):
+        """Wait for any in-flight background sample to complete."""
+        return self._refresh_done.wait(timeout=timeout)
+
+    def seconds_until_due(self, now=None):
+        """Seconds until the next background refresh is due, or None if disabled."""
+        with self._lock:
+            if self._is_disabled_locked():
+                return None
+            if self._refresh_in_flight:
+                return self.CACHE_SECONDS
+            if self._read_at is None:
+                return 0.0
+            if now is None:
+                now = time.monotonic()
+            remaining = (self._read_at + self._retry_after) - now
+            return max(0.0, remaining)
+
+    def cached_reading(self):
+        """Return ``(temperature, error_reason)`` without probing hardware."""
+        with self._lock:
+            if self._is_disabled_locked():
+                return None, self.last_error
+            value = self._cached_value_locked(time.monotonic())
+            return value, (None if value is not None else self.last_error)
+
+    def temperature(self):
+        """Non-blocking cached read; starts one background worker when due."""
+        with self._lock:
+            if self._is_disabled_locked():
+                return None
+            now = time.monotonic()
+            cached = self._cached_value_locked(now)
+            due = (
+                self._read_at is None
+                or now < self._read_at
+                or now - self._read_at >= self._retry_after
+            )
+            if due:
+                if not self._refresh_in_flight:
+                    self._start_refresh_locked()
+                elif self._read_at is None:
+                    # A reset cleared _read_at while a stale worker was still
+                    # exiting; schedule one fresh pass as soon as it finishes.
+                    self._rescan_pending = True
+            return cached
+
+    def as_dict(self):
+        with self._lock:
+            self._cached_value_locked(time.monotonic())
+            data = AuxSensor.as_dict(self)
+            if self.last_error:
+                data["last_error"] = self.last_error
+            if self.disabled_reason:
+                data["disabled_reason"] = self.disabled_reason
+            return data
+
+
+def _scsi_host_pci_address(host_path):
+    """PCI address (``0000:01:00.0``) behind a scsi_host node, if any."""
+    for candidate in (os.path.join(host_path, "device"), host_path):
+        resolved = os.path.realpath(candidate)
+        matches = _PCI_PATH_ADDRESS.findall(resolved)
+        if matches:
+            return matches[-1]
+    return None
+
+
+_OEM_PLACEHOLDER_NAMES = frozenset({
+    "unknown", "n/a", "na", "none", "default", "default string",
+    "to be filled by o.e.m.", "not specified",
+})
+
+
+def _clean_hba_name(raw):
+    if not raw:
+        return None
+    cleaned = "".join(ch if ord(ch) >= 0x20 else " " for ch in raw)
+    cleaned = " ".join(cleaned.split())
+    if not cleaned or cleaned.lower() in _OEM_PLACEHOLDER_NAMES:
+        return None
+    return cleaned
+
+
+def _hba_label(host_path, driver, ioc_number):
+    """Human-readable label for a Broadcom / LSI HBA host."""
+    board = _clean_hba_name(read_text(os.path.join(host_path, "board_name")))
+    product = _clean_hba_name(read_text(os.path.join(host_path, "version_product")))
+    name = board or product
+    if not name:
+        name = _pci_label(_scsi_host_pci_address(host_path))
+    if not name:
+        name = driver if ioc_number is None else "%s#%d" % (driver, ioc_number)
+    return "阵列卡 %s" % name
+
+
+def _mpt_hwmon_by_pci():
+    """Map PCI addresses to native kernel ``mpt3sas``/``mpt2sas`` hwmon dirs."""
+    by_pci = {}
+    for path, name in hwmon_nodes():
+        if name not in MPT_HBA_DEVICES:
+            continue
+        address = _pci_address(path) or _scsi_host_pci_address(path)
+        if address and address not in by_pci:
+            by_pci[address] = path
+    return by_pci
+
+
+def _get_or_create_hba_sensor(registry_key, ident, ctl_device, driver,
+                              ioc_number, label, host=None, hwmon_path=None):
+    """Return the process-wide singleton :class:`MptHbaSensor` for a host."""
+    created = False
+    with _MPT_REGISTRY_LOCK:
+        sensor = _MPT_SENSOR_REGISTRY.get(registry_key)
+        if sensor is None:
+            sensor = MptHbaSensor(
+                ident, ctl_device, driver, ioc_number, label,
+                host=host, hwmon_path=hwmon_path,
+            )
+            _MPT_SENSOR_REGISTRY[registry_key] = sensor
+            created = True
+    if not created:
+        # Acquire sensor._lock outside _MPT_REGISTRY_LOCK to preserve lock order.
+        with sensor._lock:
+            hwmon_changed = sensor.hwmon_path != hwmon_path
+            sensor.id = ident
+            sensor.label = label
+            sensor.host = host
+            sensor.hwmon_path = hwmon_path
+            sensor.path = hwmon_path or ctl_device
+            if hwmon_changed:
+                sensor._gen += 1
+                sensor._read_at = None
+                sensor._retry_after = sensor.CACHE_SECONDS
+                sensor._fail_count = 0
+                sensor._page_header = None
+                sensor._last_good = None
+                sensor._last_good_at = None
+                sensor.current = None
+                sensor.last_error = None
+                if hwmon_path:
+                    sensor.disabled_reason = None
+    return sensor
+
+
+def _discover_hba_sensors(scsi_host_glob=None):
+    """Discover Broadcom / LSI Fusion-MPT HBA hosts from sysfs via singleton registry."""
+    if scsi_host_glob is None:
+        scsi_host_glob = _SCSI_HOST_GLOB
+    mpt_hwmons = _mpt_hwmon_by_pci()
+    hosts = []
+    host_counts = {}
+    uid_counts = {}
+    for host_path in glob.glob(scsi_host_glob):
+        driver = (read_text(os.path.join(host_path, "proc_name")) or "").strip()
+        ctl_device = MPT_HBA_DEVICES.get(driver)
+        if not ctl_device:
+            continue
+        host_name = os.path.basename(host_path)
+        match = _SCSI_HOST_INDEX.search(host_name)
+        host_index = int(match.group(1)) if match else 0
+        raw_unique_id = read_int(os.path.join(host_path, "unique_id"))
+        host_counts[driver] = host_counts.get(driver, 0) + 1
+        has_unique_id = raw_unique_id is not None and 0 <= raw_unique_id <= 0xffffffff
+        ioc_number = raw_unique_id if has_unique_id else 0
+        if has_unique_id:
+            uid_key = (driver, raw_unique_id)
+            uid_counts[uid_key] = uid_counts.get(uid_key, 0) + 1
+        hosts.append((driver, ioc_number, host_index, host_name, host_path,
+                      ctl_device, has_unique_id))
+    hosts.sort()
+
+    entries = []
+    seen_registry_keys = set()
+    for (driver, ioc_number, _idx, host_name, host_path, ctl_device,
+         has_unique_id) in hosts:
+        # IOC 0 is only a usable fallback when this driver has a single host,
+        # and duplicate unique_id values across hosts of the same driver must
+        # fail closed rather than dropping the second card or polling IOC 0 twice.
+        ambiguous_uid = (
+            (not has_unique_id and host_counts[driver] > 1)
+            or (has_unique_id and uid_counts.get((driver, ioc_number), 0) > 1)
+        )
+        if ambiguous_uid:
+            ioc_number = None
+            registry_key = (ctl_device, None, host_name)
+            ident = "hba:%s:%s:temp1" % (driver, host_name)
+        else:
+            registry_key = (ctl_device, ioc_number)
+            ident = "hba:%s%d:temp1" % (driver, ioc_number)
+        if registry_key in seen_registry_keys:
+            continue
+        seen_registry_keys.add(registry_key)
+        pci_addr = _scsi_host_pci_address(host_path)
+        hwmon_path = mpt_hwmons.get(pci_addr) if pci_addr else None
+        label = _hba_label(host_path, driver, ioc_number)
+        entries.append({
+            "registry_key": registry_key,
+            "id": ident,
+            "ctl_device": ctl_device,
+            "driver": driver,
+            "ioc_number": ioc_number,
+            "label": label,
+            "host": host_name,
+            "hwmon_path": hwmon_path,
+        })
+
+    counts = {}
+    for entry in entries:
+        counts[entry["label"]] = counts.get(entry["label"], 0) + 1
+    dup_labels = sorted(label for label, count in counts.items() if count > 1)
+    for label in dup_labels:
+        group = [entry for entry in entries if entry["label"] == label]
+        other_labels = {e["label"] for e in entries if e not in group}
+        if any(entry["ioc_number"] is None for entry in group):
+            for entry in group:
+                entry["label"] = "%s (%s)" % (entry["label"], entry["host"])
+            continue
+        ioc_candidates = [
+            entry["label"] if entry["label"].endswith("#%d" % entry["ioc_number"])
+            else "%s #%d" % (entry["label"], entry["ioc_number"])
+            for entry in group
+        ]
+        if (len(set(ioc_candidates)) == len(group)
+                and not (set(ioc_candidates) & other_labels)):
+            for entry, new_label in zip(group, ioc_candidates):
+                entry["label"] = new_label
+            continue
+        driver_candidates = [
+            "%s (%s#%d)" % (entry["label"], entry["driver"], entry["ioc_number"])
+            for entry in group
+        ]
+        if (len(set(driver_candidates)) == len(group)
+                and not (set(driver_candidates) & other_labels)):
+            for entry, new_label in zip(group, driver_candidates):
+                entry["label"] = new_label
+            continue
+        for entry in group:
+            entry["label"] = "%s (%s)" % (entry["label"], entry["host"])
+
+    return [
+        _get_or_create_hba_sensor(
+            entry["registry_key"], entry["id"], entry["ctl_device"],
+            entry["driver"], entry["ioc_number"], entry["label"],
+            host=entry["host"], hwmon_path=entry["hwmon_path"],
+        )
+        for entry in entries
+    ]
+
+
+def list_hba_sensors():
+    """All discovered Broadcom / LSI HBA singleton sensors.
+
+    Every discovered host is registered even if its initial sample is still in
+    flight or returned transient ``EAGAIN``/``EBUSY`` (reporting ``None`` plus
+    ``last_error`` until the background probe succeeds).
+    """
+    sensors = _discover_hba_sensors()
+    for sensor in sensors:
+        sensor.temperature()
+    return sensors
+
+
+def _hwmon_instance_map(nodes):
+    """Map hwmon path -> unique chip instance name, disambiguating duplicate PCI nodes."""
+    base_instances = {path: _chip_instance(path, chip) for path, chip in nodes}
+    counts = {}
+    for inst in base_instances.values():
+        counts[inst] = counts.get(inst, 0) + 1
+    result = {}
+    for path, chip in nodes:
+        inst = base_instances[path]
+        if counts[inst] > 1:
+            pci = _pci_address(path)
+            suffix = pci or os.path.basename(path)
+            inst = "%s@%s" % (inst, suffix)
+        result[path] = inst
+    return result
+
+
+def _list_hwmon_aux_entries(claimed_hba_hwmons=None):
+    """Auxiliary hwmon entries as ``(kind_order, chip, index, sensor)``."""
+    nodes = hwmon_nodes()
+    instances = _hwmon_instance_map(nodes)
+    claimed_hwmons = set(claimed_hba_hwmons or ())
+    found = []
+    for path, chip in nodes:
+        if chip in CLAIMED_DRIVERS or path in claimed_hwmons:
+            continue
+        instance = instances[path]
         for input_path in glob.glob(os.path.join(path, "temp*_input")):
             base = os.path.basename(input_path)[: -len("_input")]
             try:
@@ -1498,22 +2549,50 @@ def list_aux_sensors():
                 AuxSensor("%s:%s" % (instance, base), input_path, chip, kind,
                           _aux_label(chip, kind, label, index)),
             ))
+    return found
+
+
+def list_aux_sensors():
+    """Motherboard, DIMM, HBA and other leftover temperature inputs.
+
+    Everything no dedicated source already covers, minus the inputs that read
+    absurd values.  Each becomes its own switchable source, so the user picks
+    whatever is actually wired up on their particular board.
+    """
+    hba_sensors = list_hba_sensors()
+    claimed_hba_hwmons = {s.hwmon_path for s in hba_sensors if s.hwmon_path}
+    found = _list_hwmon_aux_entries(claimed_hba_hwmons)
+    for sensor in hba_sensors:
+        found.append((
+            AUX_KIND_ORDER.index(sensor.kind), sensor.chip, sensor.ioc_number or 0,
+            sensor,
+        ))
     found.sort(key=lambda entry: entry[:3])
     return [entry[3] for entry in found]
 
 
-def list_temp_inventory():
-    """Every hwmon temperature input, including the ones no source offers.
+def list_temp_inventory(aux_sensors=None):
+    """Every temperature input, including the ones no source offers.
 
     The detection screen shows this: on a board with an unusual sensor layout it
     is the difference between "the app did not find it" and "the app found it
     and deliberately left it out", and the second one is worth being able to
     see.  Each row carries the reason it is unusable, if it is.
     """
-    offered = {sensor.id for sensor in list_aux_sensors()}
+    hba_sensors = _discover_hba_sensors()
+    claimed_hba_hwmons = {s.hwmon_path for s in hba_sensors if s.hwmon_path}
+    offered = {entry[3].id for entry in _list_hwmon_aux_entries(claimed_hba_hwmons)}
+    cached_hba = {
+        sensor.id: sensor for sensor in (aux_sensors or ())
+        if isinstance(sensor, MptHbaSensor)
+    }
+    nodes = hwmon_nodes()
+    instances = _hwmon_instance_map(nodes)
     rows = []
-    for path, chip in hwmon_nodes():
-        instance = _chip_instance(path, chip)
+    for path, chip in nodes:
+        if path in claimed_hba_hwmons:
+            continue
+        instance = instances[path]
         for input_path in glob.glob(os.path.join(path, "temp*_input")):
             base = os.path.basename(input_path)[: -len("_input")]
             try:
@@ -1553,6 +2632,29 @@ def list_temp_inventory():
                 "role": role,
                 "reason": reason,
             })
+    for sensor in hba_sensors:
+        active = cached_hba.get(sensor.id)
+        reader = active if active is not None else sensor
+        value, last_error = reader.cached_reading()
+        if value is not None:
+            role = "aux"
+            reason = None
+        else:
+            role = "skipped"
+            if last_error:
+                reason = last_error
+            elif reader.is_warming_up():
+                reason = "正在首次采样..."
+            else:
+                reason = "读数为 0 或无法读取"
+        rows.append({
+            "id": sensor.id,
+            "chip": sensor.chip,
+            "label": sensor.label,
+            "temperature": value,
+            "role": role,
+            "reason": reason,
+        })
     rows.sort(key=lambda row: (row["reason"] is not None, row["chip"], row["id"]))
     return rows
 
@@ -1705,13 +2807,17 @@ def smartctl_temperature(device):
     except ValueError:
         return None
     current = (data.get("temperature") or {}).get("current")
-    if isinstance(current, int):
+    if isinstance(current, int) and not isinstance(current, bool) and 0 < current < 120:
         return current
     for row in data.get("ata_smart_attributes", {}).get("table", []):
         if row.get("name") in ("Temperature_Celsius", "Airflow_Temperature_Cel"):
             raw = (row.get("raw") or {}).get("value")
-            if isinstance(raw, int):
-                return raw
+            if isinstance(raw, int) and not isinstance(raw, bool):
+                # Many SATA drives pack current/min/max into the 48-bit SMART
+                # raw value; the low byte holds the current Celsius temperature.
+                temp = raw & 0xff
+                if 0 < temp < 120:
+                    return temp
     return None
 
 
@@ -1746,7 +2852,7 @@ class DiskSensor:
         value = None
         if self.hwmon:
             raw = read_int(os.path.join(self.hwmon, "temp1_input"))
-            if raw:
+            if raw is not None and 0 < raw <= 150000:
                 value = raw / 1000.0
         if value is None and self.device:
             value = smartctl_temperature(self.device)
@@ -1772,10 +2878,11 @@ def list_disk_sensors():
         if name not in DISK_DRIVERS:
             continue
         device = _block_name_for_hwmon(path)
-        if device in seen:
+        key = device or path
+        if key in seen:
             continue
-        seen.add(device)
-        sensors.append(DiskSensor(device, path, name, _disk_identity(device)))
+        seen.add(key)
+        sensors.append(DiskSensor(device, path, name, _disk_identity(device) or name))
 
     if shutil.which("smartctl") or os.path.exists("/usr/sbin/smartctl"):
         for path in sorted(glob.glob("/sys/block/*")):
@@ -1787,7 +2894,7 @@ def list_disk_sensors():
             if not os.path.isdir(os.path.join(path, "device")):
                 continue
             sensors.append(DiskSensor(device, None, "smartctl", _disk_identity(device)))
-    sensors.sort(key=lambda sensor: sensor.device)
+    sensors.sort(key=lambda sensor: (sensor.device or "", sensor.id or ""))
     return sensors
 
 
@@ -1806,7 +2913,7 @@ def read_hdd(sensors=None, selected=None):
         if selected and sensor.id not in selected and sensor.device not in selected:
             continue
         if value is not None:
-            readings.append((value, sensor.device))
+            readings.append((value, sensor.device or sensor.id or "disk"))
     if not readings:
         return None, None
     value, device = max(readings)
@@ -1821,7 +2928,7 @@ def read_hdd(sensors=None, selected=None):
 def detect_other_controllers():
     """PWM-capable hwmon nodes that are neither the active controller nor
     something we should touch (GPU fans, disk bays, CPU drivers)."""
-    active = find_controller()[0]
+    active = hwmon_controller()[0]
     found = []
     for path, name in hwmon_nodes():
         if path == active or not has_pwm_attribute(path):

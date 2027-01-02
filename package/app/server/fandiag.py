@@ -34,6 +34,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 
@@ -58,7 +59,8 @@ MAX_AGE_DAYS = 7
 
 #: hwmon drivers that mean "this is a GPU fan / disk bay / CPU sensor".
 MODULE_GREP = ("nct|it87|f718|w836|coretemp|k10temp|zenpower|nvidia|amdgpu|"
-               "radeon|nouveau|i915|xe|drivetemp|nvme|smartctl")
+               "radeon|nouveau|i915|xe|drivetemp|nvme|smartctl|mpt3sas|mpt2sas|"
+               "megaraid_sas|mpi3mr")
 #: Modules whose presence (or absence) explains a missing controller.
 CANDIDATE_MODULES = ("nct6775", "nct6683", "it87", "f71882fg", "w83627ehf",
                      "drivetemp", "coretemp", "k10temp")
@@ -105,13 +107,13 @@ def mask_disk_id(value):
     if not text:
         return None
     name = os.path.basename(text)
-    for prefix in ("ata-", "scsi-", "sata-", "nvme-", "mmc-", "usb-"):
+    for prefix in ("ata-", "scsi-", "sata-", "nvme-", "mmc-", "usb-", "wwn-"):
         if name.startswith(prefix):
             name = name[len(prefix):]
             break
     head, _sep, tail = name.partition("_")
     if not tail:
-        return mask_identifier(name, 6)
+        return fingerprint(name)
     model = head.replace("_", " ").strip() or "unknown"
     return "%s · serial %s" % (model, fingerprint(tail))
 
@@ -348,8 +350,7 @@ def _board_section(out, errors):
                                     "容器内，或权限不足。"))
     out.append(_lines("dmidecode 主板",
                       _filtered(run_command(["dmidecode", "-t", "2"], errors),
-                                ("Manufacturer", "Product Name", "Version",
-                                 "Serial Number"))))
+                                ("Manufacturer", "Product Name", "Version"))))
 
 
 def _cpu_temps():
@@ -404,7 +405,14 @@ def _gpu_section(ctx, out, errors):
         kept = [line.strip() for line in lspci.splitlines()
                 if any(token in line.lower() for token in tokens)]
         out.append(_lines("lspci（显示设备）", "\n".join(kept) if kept else None))
-    out.append(_lines("nvidia-smi -L", run_command(["nvidia-smi", "-L"], None)))
+    nvidia_list = run_command(["nvidia-smi", "-L"], None)
+    if nvidia_list:
+        nvidia_list = re.sub(
+            r"\(UUID:\s*([^)]+)\)",
+            lambda m: "(UUID: %s)" % (fingerprint(m.group(1)) or "**已脱敏**"),
+            nvidia_list,
+        )
+    out.append(_lines("nvidia-smi -L", nvidia_list))
     hardware = ctx.get("hardware") or {}
     gpus = hardware.get("gpus") or []
     if gpus:
@@ -489,21 +497,45 @@ def _hwmon_lines(path):
 def _hwmon_section(ctx, out, errors):
     out.append(_section("6. 风扇控制器（hwmon）/ fan controllers"))
     nodes = fanhardware.hwmon_nodes()
-    active_path, active_name, profile = fanhardware.find_controller()
+    status = ctx.get("status") or {}
+    hardware = ctx.get("hardware") or {}
+    identity = ctx.get("active_identity")
+    active_name = status.get("chip") or hardware.get("chip")
+    profile_info = status.get("controller") or hardware.get("controller")
+    active_path = None
+    if active_name:
+        if (identity and status.get("driver_mode") == "software"
+                and identity.get("control_interface") == "raw-superio"):
+            active_path = "raw:%s:%s" % (
+                identity.get("raw_kind") or "superio",
+                identity.get("config_port") or "?",
+            )
+        else:
+            for path, name in nodes:
+                if name == active_name:
+                    active_path = path
+                    break
+    elif not status and not hardware:
+        # Read-only hwmon lookup only; never probe/reopen raw Super-I/O here
+        # because exporting diagnostics must not tear down a live controller.
+        hw_path, hw_name, hw_profile = fanhardware.hwmon_controller()
+        active_path, active_name = hw_path, hw_name
+        profile_info = hw_profile.as_dict() if hw_profile is not None else None
     out.append(_field("hwmon 节点数", len(nodes)))
     out.append(_field("当前控制器",
-                      "%s (%s)" % (active_name, active_path) if active_path
-                      else "未识别"))
+                      "%s (%s)" % (active_name, active_path)
+                      if active_name and active_path
+                      else (active_name or "未识别")))
     out.append(_field("控制器家族",
-                      "%s（%s）" % (profile.key,
-                                    "可调速" if profile.controllable else "仅监控")
-                      if profile is not None else "无"))
+                      "%s（%s）" % (profile_info.get("key"),
+                                    "可调速" if profile_info.get("controllable")
+                                    else "仅监控")
+                      if isinstance(profile_info, dict) and profile_info.get("key")
+                      else "无"))
     out.append(_field("可控制控制器数",
                       ctx.get("controllable_fan_controller_count")))
     out.append(_field("可控制 PWM 通道数", len(ctx.get("channels") or [])))
-    status = ctx.get("status") or {}
     out.append(_field("驱动模式", status.get("driver_mode_label") or "未识别"))
-    identity = ctx.get("active_identity")
     if identity:
         out.append(_lines("主动识别控制器",
                           "\n".join("%s: %s" % (key, value)
@@ -615,15 +647,37 @@ def _sensors_section(ctx, out, errors):
     status = ctx.get("status") or {}
     sources = status.get("source_list") or []
     if sources:
-        out.append(_lines("应用温度源",
-                          "\n".join("%s (%s): %s C [%s]%s"
-                                    % (item.get("label"), item.get("key"),
-                                       item.get("temperature"),
-                                       "已启用" if item.get("enabled")
-                                       else "未参与调速",
-                                       " · " + str(item.get("detail"))
-                                       if item.get("detail") else "")
-                                    for item in sources)))
+        source_lines = []
+        for item in sources:
+            extra = []
+            if item.get("detail"):
+                extra.append(str(item.get("detail")))
+            if item.get("disabled_reason"):
+                extra.append("熔断=%s" % item.get("disabled_reason"))
+            elif item.get("last_error"):
+                extra.append("错误=%s" % item.get("last_error"))
+            source_lines.append(
+                "%s (%s): %s C [%s]%s"
+                % (item.get("label"), item.get("key"),
+                   item.get("temperature"),
+                   "已启用" if item.get("enabled") else "未参与调速",
+                   " · " + " | ".join(extra) if extra else "")
+            )
+        out.append(_lines("应用温度源", "\n".join(source_lines)))
+    inventory = (ctx.get("hardware") or {}).get("temp_inventory") or []
+    hba_rows = [row for row in inventory
+                if str(row.get("id") or "").startswith("hba:")]
+    if hba_rows:
+        out.append(_lines(
+            "阵列卡温度清单",
+            "\n".join(
+                "%s (%s, %s): %s C [%s]%s"
+                % (row.get("label"), row.get("id"), row.get("chip"),
+                   row.get("temperature"), row.get("role"),
+                   " · " + str(row.get("reason")) if row.get("reason") else "")
+                for row in hba_rows
+            ),
+        ))
     fans = status.get("fans") or []
     if fans:
         out.append(_lines("应用风扇状态",
@@ -764,7 +818,7 @@ def _runtime_logs_section(ctx, out, _errors):
         out.append(_field("日志文件", "%s（%s）"
                           % (item.get("name"), item.get("path"))))
         if item.get("truncated"):
-            out.append(_field("  说明", "文件较大，仅保留前 1 MiB"))
+            out.append(_field("  说明", "文件较大，仅保留末尾 1 MiB"))
         out.append("\n" + (item.get("content") or "（空文件）") + "\n")
     if missing:
         out.append(_field("未找到的日志", "、".join(missing)))
@@ -775,6 +829,9 @@ def _runtime_logs_section(ctx, out, _errors):
 # --------------------------------------------------------------------------- #
 
 
+_DISK_ID_PATTERN = re.compile(r"^(?:ata|scsi|sata|nvme|mmc|usb|wwn)-.+", re.I)
+
+
 def sanitise(value, key=""):
     """Copy ``value`` with credentials and full identifiers taken out."""
     if any(hint in key.lower() for hint in SENSITIVE_HINTS):
@@ -782,10 +839,15 @@ def sanitise(value, key=""):
     if isinstance(value, dict):
         return {str(k): sanitise(v, str(k)) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
+        if key.lower() == "hdd_devices":
+            return [
+                mask_disk_id(item) if isinstance(item, str) else sanitise(item, key)
+                for item in value
+            ]
         return [sanitise(item, key) for item in value]
     if isinstance(value, str):
         text = value.strip()
-        if text.startswith("/dev/disk/by-id/"):
+        if text.startswith("/dev/disk/by-id/") or _DISK_ID_PATTERN.match(text):
             return mask_disk_id(text)
         if re.fullmatch(r"(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}", text):
             return mask_mac(text)
@@ -855,6 +917,7 @@ class DiagnosticStore:
         self.log = log or (lambda _message: None)
         self._paths = dict(paths or {})
         self._paths["diagnostics"] = directory
+        self._lock = threading.Lock()
 
     def paths(self):
         """The runtime paths as the report should print them."""
@@ -886,33 +949,44 @@ class DiagnosticStore:
 
     def create(self, text):
         """Write one report and return its file name.  Raises OSError on failure."""
-        self._ensure_directory()
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        name = NAME_TEMPLATE % (
-            self.app_name, self.version, self.device_slug(), stamp)
-        counter = 2
-        while os.path.exists(os.path.join(self.directory, name)):
+        with self._lock:
+            self._ensure_directory()
+            stamp = time.strftime("%Y%m%d-%H%M%S")
             name = NAME_TEMPLATE % (
-                self.app_name, self.version, self.device_slug(),
-                "%s-%d" % (stamp, counter))
-            counter += 1
-        target = os.path.join(self.directory, name)
-        handle = tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", dir=self.directory, prefix=".diag-",
-            suffix=".txt", delete=False)
-        try:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        finally:
-            handle.close()
-        os.replace(handle.name, target)
-        try:
-            os.chmod(target, 0o600)
-        except OSError:
-            pass
-        self.prune()
-        return name
+                self.app_name, self.version, self.device_slug(), stamp)
+            counter = 2
+            while os.path.exists(os.path.join(self.directory, name)):
+                name = NAME_TEMPLATE % (
+                    self.app_name, self.version, self.device_slug(),
+                    "%s-%d" % (stamp, counter))
+                counter += 1
+            target = os.path.join(self.directory, name)
+            handle = tempfile.NamedTemporaryFile(
+                "w", encoding="utf-8", dir=self.directory, prefix=".diag-",
+                suffix=".txt", delete=False)
+            tmp_name = handle.name
+            try:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+                handle.close()
+                os.replace(tmp_name, target)
+            except BaseException:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+            try:
+                os.chmod(target, 0o600)
+            except OSError:
+                pass
+            self.prune()
+            return name
 
     # -- reading ----------------------------------------------------------- #
 

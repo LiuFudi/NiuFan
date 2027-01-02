@@ -91,7 +91,7 @@ TEXT_SUFFIXES = (".py", ".js", ".css", ".html", ".json", ".sh", ".md", ".txt",
 FORBIDDEN = (
     (re.compile(r"/vol\d+/"), "NAS 绝对路径 /volN/"),
     (re.compile("备份-PC"), "NAS 归档路径 备份-PC"),
-    (re.compile(r"\b(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b"),
+    (re.compile(r"\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b"),
      "内网 IP"),
     (re.compile(r"(?i)\b(?:password|passwd|secret|api[_-]?key|token)\b\s*[:=]\s*[\"'][^\"'\s]{6,}[\"']"),
      "疑似口令 / token"),
@@ -157,7 +157,7 @@ def daemon_version(path):
 
 
 def changelog_version(path):
-    match = re.search(r"^##\s+\[([^\]]+)\]", read_text(path), re.M)
+    match = re.search(r"^##\s+\[(?!Unreleased\])([^\]]+)\]", read_text(path), re.M)
     return match.group(1) if match else None
 
 
@@ -186,9 +186,15 @@ def wanted_mode(name, is_dir):
     return 0o644
 
 
+def clear_owner(member):
+    member.uid = member.gid = 0
+    member.uname = member.gname = ""
+
+
 def normalise_tar(members, get_data, writer):
-    """Rewrite every member of a tar with the mode policy above."""
+    """Normalise permissions and strip the build host's user and group."""
     for member in members:
+        clear_owner(member)
         member.mode = wanted_mode(member.name, member.isdir())
         if member.isreg():
             payload = get_data(member)
@@ -381,6 +387,15 @@ def source_package_names(root):
     return appname, version
 
 
+def source_file_mode(arcname):
+    """Canonical file mode inside source archives (independent of host umask)."""
+    if (arcname == "build-fpk.sh"
+            or arcname.startswith("package/cmd/")
+            or arcname.endswith(".sh")):
+        return 0o755
+    return 0o644
+
+
 def write_source_packages(root, outdir):
     """Build ``<appname>-<version>-source.tar.gz`` and ``.zip``.
 
@@ -408,17 +423,21 @@ def write_source_packages(root, outdir):
                 with zipfile.ZipFile(handle.name, "w",
                                      compression=zipfile.ZIP_DEFLATED) as out:
                     for arcname, path in items:
+                        mode = source_file_mode(arcname)
+                        zinfo = zipfile.ZipInfo("%s/%s" % (appname, arcname))
+                        zinfo.compress_type = zipfile.ZIP_DEFLATED
+                        zinfo.create_system = 3  # Unix permissions
+                        zinfo.external_attr = (0o100000 | mode) << 16
                         with open(path, "rb") as source:
-                            out.writestr("%s/%s" % (appname, arcname),
-                                         source.read())
+                            out.writestr(zinfo, source.read())
             else:
                 with tarfile.open(handle.name, "w:gz",
                                   format=tarfile.GNU_FORMAT) as out:
                     for arcname, path in items:
                         info = out.gettarinfo(
                             path, arcname="%s/%s" % (appname, arcname))
-                        info.uid = info.gid = 0
-                        info.uname = info.gname = ""
+                        clear_owner(info)
+                        info.mode = source_file_mode(arcname)
                         with open(path, "rb") as source:
                             out.addfile(info, source)
             os.replace(handle.name, target)
@@ -466,6 +485,26 @@ def cmd_sourcepkg(args):
         check.case(not qr_images,
                    "源码包内没有独立收款码图片（%s）"
                    % (qr_images[:3] or "干净"))
+        bad_tar_modes = [
+            "%s=%o" % (m.name, m.mode & 0o777)
+            for m in archive.getmembers()
+            if m.isreg() and (m.mode & 0o777) != source_file_mode(
+                m.name[len(appname) + 1:])
+        ]
+        check.case(not bad_tar_modes,
+                   "tar.gz 源码包权限规范（%s）" % (bad_tar_modes[:3] or "干净"))
+    with zipfile.ZipFile(paths[1]) as zarchive:
+        znames = zarchive.namelist()
+        inside = "%s/package/manifest" % appname
+        check.case(inside in znames, "zip 包内有 %s" % inside)
+        bad_zip_modes = [
+            "%s=%o" % (zi.filename, (zi.external_attr >> 16) & 0o777)
+            for zi in zarchive.infolist()
+            if ((zi.external_attr >> 16) & 0o777) != source_file_mode(
+                zi.filename[len(appname) + 1:])
+        ]
+        check.case(not bad_zip_modes,
+                   "zip 源码包权限规范（%s）" % (bad_zip_modes[:3] or "干净"))
     return check.finish()
 
 
@@ -503,17 +542,8 @@ def stamp(source, target):
                               lambda m: m.group(1) + digest, manifest)
         blobs["manifest"] = manifest.encode("utf-8")
 
-    with tarfile.open(source, "r:gz") as outer:
-        members = outer.getmembers()
-        with tarfile.open(target, "w:gz", format=tarfile.GNU_FORMAT) as out:
-            for member in members:
-                member.mode = wanted_mode(member.name, member.isdir())
-                if member.name in blobs:
-                    payload = blobs[member.name]
-                    member.size = len(payload)
-                    out.addfile(member, io.BytesIO(payload))
-                else:
-                    out.addfile(member)
+    with tarfile.open(target, "w:gz", format=tarfile.GNU_FORMAT) as out:
+        normalise_tar(members, lambda m: blobs[m.name], out)
     return target
 
 
@@ -522,6 +552,10 @@ def cmd_stamp(args):
     print("stamp: %s 权限已归一（cmd/* 755，其余 644，目录 755），"
           "manifest checksum 已按新的 app.tgz 重算" % (args.output or args.fpk))
     return 0
+
+
+def has_owner_info(members):
+    return any(m.uname or m.gname or m.uid or m.gid for m in members)
 
 
 def cmd_fpk(args):
@@ -534,6 +568,7 @@ def cmd_fpk(args):
                 handle = outer.extractfile(member)
                 blobs[name] = handle.read() if handle else b""
 
+        check.case(not has_owner_info(outer.getmembers()), "外层不保留构建用户和组信息")
         check.case("manifest" in members, "包含 manifest")
         check.case("app.tgz" in members, "包含 app.tgz")
         symlinks = [m.name for m in members.values() if m.issym() or m.islnk()]
@@ -567,6 +602,7 @@ def cmd_fpk(args):
         with tarfile.open(fileobj=io.BytesIO(blobs.get("app.tgz", b"")),
                           mode="r:gz") as app:
             inner = app.getmembers()
+            check.case(not has_owner_info(inner), "app.tgz 不保留构建用户和组信息")
             names = {m.name for m in inner}
             inner_links = [m.name for m in inner if m.issym() or m.islnk()]
             inner_modes = ["%s=%o" % (m.name, m.mode) for m in inner
