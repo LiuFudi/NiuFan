@@ -28,6 +28,9 @@ Usage:  python3 tools/test_diagnostics.py [--root .] [--keep]
 from __future__ import annotations
 
 import argparse
+import sys
+
+sys.dont_write_bytecode = True
 import json
 import os
 import re
@@ -504,9 +507,11 @@ def main(argv=None):
     fandiag = modules[1]
     # Not ``mkdtemp``: on Windows it creates the directory with mode 0o700,
     # which becomes a DACL that a restricted token cannot create children in.
+    user_workdir = bool(args.workdir)
     workdir = args.workdir or os.path.join(
         tempfile.gettempdir(), "niufan-diag-%d-%d" % (os.getpid(), int(time.time())))
-    shutil.rmtree(workdir, ignore_errors=True)
+    if not user_workdir:
+        shutil.rmtree(workdir, ignore_errors=True)
     os.makedirs(workdir, exist_ok=True)
     for name in ("etc", "var", "ui"):
         os.makedirs(os.path.join(workdir, name), exist_ok=True)
@@ -528,7 +533,7 @@ def main(argv=None):
 
     port = args.port or free_port()
     log_path = os.path.join(workdir, "daemon.log")
-    command = [sys.executable, "-X", "utf8", daemon, "run",
+    command = [sys.executable, "-B", "-X", "utf8", daemon, "run",
                "--appdest", os.path.join(workdir, "app"),
                "--etc", os.path.join(workdir, "etc"),
                "--var", os.path.join(workdir, "var"),
@@ -563,7 +568,7 @@ def main(argv=None):
             process.wait(timeout=15)
         except subprocess.TimeoutExpired:
             process.kill()
-        if args.keep:
+        if args.keep or user_workdir:
             print("保留工作目录：%s" % workdir)
         else:
             shutil.rmtree(workdir, ignore_errors=True)

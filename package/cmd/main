@@ -52,10 +52,21 @@ check_process() {
 
 # Any daemon process still alive, whether or not the PID file knows about it.
 leftover_pids() {
+    if [ -d /proc ]; then
+        local entry pid
+        for entry in /proc/[0-9]*; do
+            pid="${entry#/proc/}"
+            if check_process "$pid"; then
+                printf '%s\n' "$pid"
+            fi
+        done
+        return 0
+    fi
     pgrep -f -- "$DAEMON" 2>/dev/null
 }
 
 running_pid() {
+    local prune="${1:-}"
     [ -r "$PID_FILE" ] || return 1
     local pid
     pid="$(head -n 1 "$PID_FILE" 2>/dev/null | tr -d '[:space:]')"
@@ -63,10 +74,12 @@ running_pid() {
         printf '%s' "$pid"
         return 0
     fi
-    if [ -n "$pid" ]; then
-        log_msg "clearing stale pid file: pid $pid is not our daemon"
+    if [ "$prune" = "--prune" ]; then
+        if [ -n "$pid" ]; then
+            log_msg "clearing stale pid file: pid $pid is not our daemon"
+        fi
+        rm -f "$PID_FILE"
     fi
-    rm -f "$PID_FILE"
     return 1
 }
 
@@ -80,6 +93,15 @@ status() {
 lock_lifecycle() {
     # Share one lock across start/stop callbacks, but never with the daemon.
     exec 9>>"$PKGVAR/lifecycle.lock" || return 1
+    if command -v flock >/dev/null 2>&1; then
+        flock 9
+        return $?
+    fi
+    if [ ! -x "$PYTHON" ]; then
+        log_msg "ERROR: python3 not found"
+        echo "$APP_TITLE: python3 is required but was not found" >> "${TRIM_TEMP_LOGFILE:-/dev/null}"
+        return 1
+    fi
     "$PYTHON" -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
 }
 
@@ -173,7 +195,7 @@ stop_pid() {
 
 stop_process() {
     local pid stray
-    if pid="$(running_pid)"; then
+    if pid="$(running_pid --prune)"; then
         stop_pid "$pid" || return 1
     fi
     for stray in $(leftover_pids); do

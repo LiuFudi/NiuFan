@@ -91,7 +91,7 @@ TEXT_SUFFIXES = (".py", ".js", ".css", ".html", ".json", ".sh", ".md", ".txt",
 FORBIDDEN = (
     (re.compile(r"/vol\d+/"), "NAS 绝对路径 /volN/"),
     (re.compile("备份-PC"), "NAS 归档路径 备份-PC"),
-    (re.compile(r"\b(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b"),
+    (re.compile(r"\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b"),
      "内网 IP"),
     (re.compile(r"(?i)\b(?:password|passwd|secret|api[_-]?key|token)\b\s*[:=]\s*[\"'][^\"'\s]{6,}[\"']"),
      "疑似口令 / token"),
@@ -387,6 +387,15 @@ def source_package_names(root):
     return appname, version
 
 
+def source_file_mode(arcname):
+    """Canonical file mode inside source archives (independent of host umask)."""
+    if (arcname == "build-fpk.sh"
+            or arcname.startswith("package/cmd/")
+            or arcname.endswith(".sh")):
+        return 0o755
+    return 0o644
+
+
 def write_source_packages(root, outdir):
     """Build ``<appname>-<version>-source.tar.gz`` and ``.zip``.
 
@@ -414,9 +423,13 @@ def write_source_packages(root, outdir):
                 with zipfile.ZipFile(handle.name, "w",
                                      compression=zipfile.ZIP_DEFLATED) as out:
                     for arcname, path in items:
+                        mode = source_file_mode(arcname)
+                        zinfo = zipfile.ZipInfo("%s/%s" % (appname, arcname))
+                        zinfo.compress_type = zipfile.ZIP_DEFLATED
+                        zinfo.create_system = 3  # Unix permissions
+                        zinfo.external_attr = (0o100000 | mode) << 16
                         with open(path, "rb") as source:
-                            out.writestr("%s/%s" % (appname, arcname),
-                                         source.read())
+                            out.writestr(zinfo, source.read())
             else:
                 with tarfile.open(handle.name, "w:gz",
                                   format=tarfile.GNU_FORMAT) as out:
@@ -424,6 +437,7 @@ def write_source_packages(root, outdir):
                         info = out.gettarinfo(
                             path, arcname="%s/%s" % (appname, arcname))
                         clear_owner(info)
+                        info.mode = source_file_mode(arcname)
                         with open(path, "rb") as source:
                             out.addfile(info, source)
             os.replace(handle.name, target)
@@ -471,6 +485,26 @@ def cmd_sourcepkg(args):
         check.case(not qr_images,
                    "源码包内没有独立收款码图片（%s）"
                    % (qr_images[:3] or "干净"))
+        bad_tar_modes = [
+            "%s=%o" % (m.name, m.mode & 0o777)
+            for m in archive.getmembers()
+            if m.isreg() and (m.mode & 0o777) != source_file_mode(
+                m.name[len(appname) + 1:])
+        ]
+        check.case(not bad_tar_modes,
+                   "tar.gz 源码包权限规范（%s）" % (bad_tar_modes[:3] or "干净"))
+    with zipfile.ZipFile(paths[1]) as zarchive:
+        znames = zarchive.namelist()
+        inside = "%s/package/manifest" % appname
+        check.case(inside in znames, "zip 包内有 %s" % inside)
+        bad_zip_modes = [
+            "%s=%o" % (zi.filename, (zi.external_attr >> 16) & 0o777)
+            for zi in zarchive.infolist()
+            if ((zi.external_attr >> 16) & 0o777) != source_file_mode(
+                zi.filename[len(appname) + 1:])
+        ]
+        check.case(not bad_zip_modes,
+                   "zip 源码包权限规范（%s）" % (bad_zip_modes[:3] or "干净"))
     return check.finish()
 
 

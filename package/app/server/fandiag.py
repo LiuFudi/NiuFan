@@ -34,6 +34,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 
@@ -105,13 +106,13 @@ def mask_disk_id(value):
     if not text:
         return None
     name = os.path.basename(text)
-    for prefix in ("ata-", "scsi-", "sata-", "nvme-", "mmc-", "usb-"):
+    for prefix in ("ata-", "scsi-", "sata-", "nvme-", "mmc-", "usb-", "wwn-"):
         if name.startswith(prefix):
             name = name[len(prefix):]
             break
     head, _sep, tail = name.partition("_")
     if not tail:
-        return mask_identifier(name, 6)
+        return fingerprint(name)
     model = head.replace("_", " ").strip() or "unknown"
     return "%s · serial %s" % (model, fingerprint(tail))
 
@@ -403,7 +404,14 @@ def _gpu_section(ctx, out, errors):
         kept = [line.strip() for line in lspci.splitlines()
                 if any(token in line.lower() for token in tokens)]
         out.append(_lines("lspci（显示设备）", "\n".join(kept) if kept else None))
-    out.append(_lines("nvidia-smi -L", run_command(["nvidia-smi", "-L"], None)))
+    nvidia_list = run_command(["nvidia-smi", "-L"], None)
+    if nvidia_list:
+        nvidia_list = re.sub(
+            r"\(UUID:\s*([^)]+)\)",
+            lambda m: "(UUID: %s)" % (fingerprint(m.group(1)) or "**已脱敏**"),
+            nvidia_list,
+        )
+    out.append(_lines("nvidia-smi -L", nvidia_list))
     hardware = ctx.get("hardware") or {}
     gpus = hardware.get("gpus") or []
     if gpus:
@@ -488,21 +496,45 @@ def _hwmon_lines(path):
 def _hwmon_section(ctx, out, errors):
     out.append(_section("6. 风扇控制器（hwmon）/ fan controllers"))
     nodes = fanhardware.hwmon_nodes()
-    active_path, active_name, profile = fanhardware.find_controller()
+    status = ctx.get("status") or {}
+    hardware = ctx.get("hardware") or {}
+    identity = ctx.get("active_identity")
+    active_name = status.get("chip") or hardware.get("chip")
+    profile_info = status.get("controller") or hardware.get("controller")
+    active_path = None
+    if active_name:
+        if (identity and status.get("driver_mode") == "software"
+                and identity.get("control_interface") == "raw-superio"):
+            active_path = "raw:%s:%s" % (
+                identity.get("raw_kind") or "superio",
+                identity.get("config_port") or "?",
+            )
+        else:
+            for path, name in nodes:
+                if name == active_name:
+                    active_path = path
+                    break
+    elif not status and not hardware:
+        # Read-only hwmon lookup only; never probe/reopen raw Super-I/O here
+        # because exporting diagnostics must not tear down a live controller.
+        hw_path, hw_name, hw_profile = fanhardware.hwmon_controller()
+        active_path, active_name = hw_path, hw_name
+        profile_info = hw_profile.as_dict() if hw_profile is not None else None
     out.append(_field("hwmon 节点数", len(nodes)))
     out.append(_field("当前控制器",
-                      "%s (%s)" % (active_name, active_path) if active_path
-                      else "未识别"))
+                      "%s (%s)" % (active_name, active_path)
+                      if active_name and active_path
+                      else (active_name or "未识别")))
     out.append(_field("控制器家族",
-                      "%s（%s）" % (profile.key,
-                                    "可调速" if profile.controllable else "仅监控")
-                      if profile is not None else "无"))
+                      "%s（%s）" % (profile_info.get("key"),
+                                    "可调速" if profile_info.get("controllable")
+                                    else "仅监控")
+                      if isinstance(profile_info, dict) and profile_info.get("key")
+                      else "无"))
     out.append(_field("可控制控制器数",
                       ctx.get("controllable_fan_controller_count")))
     out.append(_field("可控制 PWM 通道数", len(ctx.get("channels") or [])))
-    status = ctx.get("status") or {}
     out.append(_field("驱动模式", status.get("driver_mode_label") or "未识别"))
-    identity = ctx.get("active_identity")
     if identity:
         out.append(_lines("主动识别控制器",
                           "\n".join("%s: %s" % (key, value)
@@ -774,6 +806,9 @@ def _runtime_logs_section(ctx, out, _errors):
 # --------------------------------------------------------------------------- #
 
 
+_DISK_ID_PATTERN = re.compile(r"^(?:ata|scsi|sata|nvme|mmc|usb|wwn)-.+", re.I)
+
+
 def sanitise(value, key=""):
     """Copy ``value`` with credentials and full identifiers taken out."""
     if any(hint in key.lower() for hint in SENSITIVE_HINTS):
@@ -781,10 +816,15 @@ def sanitise(value, key=""):
     if isinstance(value, dict):
         return {str(k): sanitise(v, str(k)) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
+        if key.lower() == "hdd_devices":
+            return [
+                mask_disk_id(item) if isinstance(item, str) else sanitise(item, key)
+                for item in value
+            ]
         return [sanitise(item, key) for item in value]
     if isinstance(value, str):
         text = value.strip()
-        if text.startswith("/dev/disk/by-id/"):
+        if text.startswith("/dev/disk/by-id/") or _DISK_ID_PATTERN.match(text):
             return mask_disk_id(text)
         if re.fullmatch(r"(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}", text):
             return mask_mac(text)
@@ -854,6 +894,7 @@ class DiagnosticStore:
         self.log = log or (lambda _message: None)
         self._paths = dict(paths or {})
         self._paths["diagnostics"] = directory
+        self._lock = threading.Lock()
 
     def paths(self):
         """The runtime paths as the report should print them."""
@@ -885,43 +926,44 @@ class DiagnosticStore:
 
     def create(self, text):
         """Write one report and return its file name.  Raises OSError on failure."""
-        self._ensure_directory()
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        name = NAME_TEMPLATE % (
-            self.app_name, self.version, self.device_slug(), stamp)
-        counter = 2
-        while os.path.exists(os.path.join(self.directory, name)):
+        with self._lock:
+            self._ensure_directory()
+            stamp = time.strftime("%Y%m%d-%H%M%S")
             name = NAME_TEMPLATE % (
-                self.app_name, self.version, self.device_slug(),
-                "%s-%d" % (stamp, counter))
-            counter += 1
-        target = os.path.join(self.directory, name)
-        handle = tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", dir=self.directory, prefix=".diag-",
-            suffix=".txt", delete=False)
-        tmp_name = handle.name
-        try:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-            handle.close()
-            os.replace(tmp_name, target)
-        except BaseException:
+                self.app_name, self.version, self.device_slug(), stamp)
+            counter = 2
+            while os.path.exists(os.path.join(self.directory, name)):
+                name = NAME_TEMPLATE % (
+                    self.app_name, self.version, self.device_slug(),
+                    "%s-%d" % (stamp, counter))
+                counter += 1
+            target = os.path.join(self.directory, name)
+            handle = tempfile.NamedTemporaryFile(
+                "w", encoding="utf-8", dir=self.directory, prefix=".diag-",
+                suffix=".txt", delete=False)
+            tmp_name = handle.name
             try:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
                 handle.close()
-            except OSError:
-                pass
+                os.replace(tmp_name, target)
+            except BaseException:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
             try:
-                os.unlink(tmp_name)
+                os.chmod(target, 0o600)
             except OSError:
                 pass
-            raise
-        try:
-            os.chmod(target, 0o600)
-        except OSError:
-            pass
-        self.prune()
-        return name
+            self.prune()
+            return name
 
     # -- reading ----------------------------------------------------------- #
 

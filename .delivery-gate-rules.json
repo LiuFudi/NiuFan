@@ -53,6 +53,24 @@
       "pattern": "(?<![A-Za-z0-9_])/vol[0-9]+/",
       "message": "Local NAS volume paths disclose private directory names.",
       "fix_hint": "Pass source directories through an argument or environment variable, without a machine-specific fallback."
+    },
+    {
+      "id": "NIUFAN_MPT_UNSIGNED_TEMP",
+      "severity": "P1",
+      "extensions": [".py"],
+      "exclude_path_globs": ["tools/test_*.py"],
+      "pattern": "struct\\.unpack_from\\(\\s*[\"']<HB[\"']",
+      "message": "MPI IO Unit Page 7 temperatures are signed int16 values, not uint16.",
+      "fix_hint": "Decode IOCTemperature and BoardTemperature with struct.unpack_from(\"<hB\", ...)."
+    },
+    {
+      "id": "NIUFAN_NCT_LINEAR_BANK_OFFSET",
+      "severity": "P1",
+      "extensions": [".py"],
+      "exclude_path_globs": ["tools/test_*.py"],
+      "pattern": "self\\.NCT_(?:FAN_MODE|PWM|TEMP_SEL)\\s*\\+\\s*slot\\s*\\*\\s*0x100",
+      "message": "NCT679x CH4-CH7 live in banks 8-B, not linear 0x100 steps from bank 1.",
+      "fix_hint": "Index the NCT_FAN_MODE / NCT_PWM / NCT_TEMP_SEL bank lookup tables by slot."
     }
   ]
 }

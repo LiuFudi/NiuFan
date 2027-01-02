@@ -836,6 +836,621 @@ class NiuFanAuditFixesTest(unittest.TestCase):
              mock.patch("subprocess.run", side_effect=AssertionError("should use cache")):
             self.assertEqual(s.temperature(), 55.0)
 
+    def test_mpt_signed_temp_page_length_reset_reply_and_etime(self):
+        # Negative signed 16-bit IOC temperature (-10 C = 0xFFF6) is filtered
+        # and falls back to valid BoardTemperature (47 C).
+        raw_neg = hba.build_io_unit_page7(ioc_temp=0xFFF6, ioc_unit=2, board_temp=47, board_unit=2)
+        self.assertEqual(fanhardware._parse_mpt_io_unit_page7(raw_neg), (47.0, None))
+
+        # Header.PageLength < 5 is rejected even in a 40-byte buffer.
+        short_hdr = bytearray(hba.build_io_unit_page7(ioc_temp=55, ioc_unit=2))
+        short_hdr[1] = 4
+        temp, err = fanhardware._parse_mpt_io_unit_page7(bytes(short_hdr))
+        self.assertIsNone(temp)
+        self.assertTrue(err)
+
+        # Header.PageLength == 5 (20 bytes) must not read bytes 0x14..0x16 as BoardTemperature.
+        five_dw = bytearray(hba.build_io_unit_page7(ioc_temp=0, ioc_unit=0, board_temp=48, board_unit=2))
+        five_dw[1] = 5
+        temp, err = fanhardware._parse_mpt_io_unit_page7(bytes(five_dw))
+        self.assertIsNone(temp)
+        self.assertTrue(err)
+
+        # Host-reset zeroed reply frame (ioctl returns 0 without copying reply/data)
+        # must be rejected on both PAGE_HEADER and PAGE_READ_CURRENT.
+        fanhardware._reset_hba_registry(clear=True)
+        now = [100.0]
+        sensor = fanhardware.MptHbaSensor("hba:mpt3sas0:temp1", "/dev/mpt3ctl", "mpt3sas", 0, "HBA")
+        zero_next = [False]
+        harness = hba.FakeMptHarness({
+            ("/dev/mpt3ctl", 0): {"payload": hba.build_io_unit_page7(54, 2)},
+        })
+
+        def wrapped_ioctl(fd, req, cmd, mutate=True):
+            if zero_next[0]:
+                return 0  # simulates MPT3_CMD_RESET leaving reply_buf/data_buf zeroed
+            return harness.fake_ioctl(fd, req, cmd, mutate)
+
+        with mock.patch.object(fanhardware.time, "monotonic", lambda: now[0]), \
+                mock.patch.object(fanhardware.os, "open", harness.fake_open), \
+                mock.patch.object(fanhardware.os, "close", harness.fake_close), \
+                mock.patch.object(fanhardware, "fcntl", hba.FakeFcntl(wrapped_ioctl)), \
+                mock.patch.object(fanhardware, "_mpt_ioctl_supported", return_value=True):
+            self.assertEqual(hba.sample_sync(sensor), 54.0)
+            # Trigger ETIME (driver loading): transient busy keeps cached 54.0 within grace.
+            etime = getattr(errno, "ETIME", None)
+            if etime is not None:
+                now[0] += 11.0
+                harness.devices[("/dev/mpt3ctl", 0)]["ioctl_error"] = OSError(etime, "timer expired")
+                self.assertEqual(hba.sample_sync(sensor), 54.0)
+                self.assertIsNone(sensor.disabled_reason)
+                harness.devices[("/dev/mpt3ctl", 0)]["ioctl_error"] = None
+            # Host reset zero-reply invalidates cached reading and header.
+            now[0] += 25.0
+            zero_next[0] = True
+            self.assertIsNone(hba.sample_sync(sensor))
+            self.assertIn("响应为空", sensor.last_error or "")
+            self.assertIsNone(sensor._page_header)
+            # INVALID_PAGE (0x0022) reports clear firmware unsupported message.
+            zero_next[0] = False
+            harness.devices[("/dev/mpt3ctl", 0)]["header_status"] = 0x0022
+            now[0] += 25.0
+            self.assertIsNone(hba.sample_sync(sensor))
+            self.assertIn("IOCStatus=0x0022", sensor.last_error or "")
+            self.assertIn("不支持 IO Unit Page 7", sensor.last_error or "")
+
+    def test_mpt_native_hwmon_dedup_high_temp_and_pci_aux_disambiguation(self):
+        fanhardware._reset_hba_registry(clear=True)
+        self.addCleanup(fanhardware._reset_hba_registry, clear=True)
+        with tempfile.TemporaryDirectory() as td:
+            # Create one mpt3sas host + matching kernel mpt3sas hwmon on 0000:01:00.0
+            # plus two identical PCI NIC hwmon nodes (mlx5_core) on 0000:02:00.0 and 0000:03:00.0.
+            hba._make_host(td, "host0", "mpt3sas", unique_id=0,
+                           board_name="SAS3008", pci_addr="0000:01:00.0")
+            pci1 = os.path.join(td, "devices", "0000:01:00.0")
+            pci2 = os.path.join(td, "devices", "0000:02:00.0")
+            pci3 = os.path.join(td, "devices", "0000:03:00.0")
+            for d in (pci1, pci2, pci3):
+                os.makedirs(d, exist_ok=True)
+            hw_mpt = os.path.join(td, "hwmon0")
+            hw_nic1 = os.path.join(td, "hwmon1")
+            hw_nic2 = os.path.join(td, "hwmon2")
+            for hw, name, dev, temp in (
+                (hw_mpt, "mpt3sas", pci1, 115000),  # 115 C > AUX_MAX_PLAUSIBLE_C (105 C)
+                (hw_nic1, "mlx5_core", pci2, 51000),
+                (hw_nic2, "mlx5_core", pci3, 53000),
+            ):
+                os.makedirs(hw, exist_ok=True)
+                os.symlink(dev, os.path.join(hw, "device"))
+                with open(os.path.join(hw, "name"), "w") as fh:
+                    fh.write(name + "\n")
+                with open(os.path.join(hw, "temp1_input"), "w") as fh:
+                    fh.write("%d\n" % temp)
+            with open(os.path.join(hw_mpt, "temp2_input"), "w") as fh:
+                fh.write("49000\n")
+
+            fake_nodes = [(hw_mpt, "mpt3sas"), (hw_nic1, "mlx5_core"), (hw_nic2, "mlx5_core")]
+            with mock.patch.object(fanhardware, "hwmon_nodes", return_value=fake_nodes), \
+                    mock.patch.object(fanhardware, "_SCSI_HOST_GLOB", os.path.join(td, "scsi_host", "*")), \
+                    mock.patch.object(fanhardware, "_mpt_config_request", side_effect=AssertionError("must use kernel hwmon")):
+                aux = fanhardware.list_aux_sensors()
+                ids = [s.id for s in aux]
+                # No duplicate mpt3sas hwmon sensor; two mlx5_core cards get distinct PCI IDs.
+                self.assertEqual(ids.count("hba:mpt3sas0:temp1"), 1)
+                self.assertFalse(any(i.startswith("mpt3sas:") for i in ids))
+                self.assertIn("mlx5_core@0000:02:00.0:temp1", ids)
+                self.assertIn("mlx5_core@0000:03:00.0:temp1", ids)
+
+                hba_sensor = [s for s in aux if isinstance(s, fanhardware.MptHbaSensor)][0]
+                self.assertTrue(hba_sensor.wait_refresh(timeout=2.0))
+                self.assertEqual(hba_sensor.cached_reading()[0], 115.0)
+
+                # Removing temp1_input falls back to Board temperature (temp2_input = 49.0 C).
+                os.unlink(os.path.join(hw_mpt, "temp1_input"))
+                hba_sensor.reset_circuit_breaker()
+                self.assertEqual(hba.sample_sync(hba_sensor), 49.0)
+
+                inv = fanhardware.list_temp_inventory(aux)
+                mpt_rows = [r for r in inv if r["chip"] == "mpt3sas"]
+                self.assertEqual(len(mpt_rows), 1)
+                self.assertEqual(mpt_rows[0]["temperature"], 49.0)
+
+    def test_superio_nct679x_ch4_to_ch7_it8613_pinmux_it8622_and_legacy_div(self):
+        # 1) NCT6796D CH4-CH7 must target banks 8-B and FAN7 RPM at 0x4ce, with 5-bit temp_sel.
+        nct_ident = hardwareid.SuperIoIdentity(
+            config_port=0x2e, vendor="Nuvoton", chip_id=0xd420, model="NCT6796D",
+            profile_key="nct6775", driver="nct6775", ldn=0x0b, io_base=0x295,
+            enabled=True, raw_kind="nct6775", pwm_count=7, rpm16=True,
+        )
+        written_regs = {}
+        bank_state = {"bank": 0, "reg": 0}
+        reg_values = {
+            (0x04, 0xce): 0x05, (0x04, 0xcf): 0xdc,  # FAN7 = 1500 RPM at 0x4ce
+            (0x08, 0x00): 0x10,  # CH4 temp_sel = 16 (PECI Agent 0, 5-bit)
+            (0x08, 0x02): 0x40,
+            (0x0b, 0x02): 0x40,
+        }
+
+        class NctFakePort:
+            def open(self, base, length=2):
+                self.base = base
+                return self
+
+            def outb(self, port, val):
+                if port == self.base:
+                    bank_state["reg"] = val
+                elif bank_state["reg"] == 0x4e:
+                    bank_state["bank"] = val
+                else:
+                    written_regs[(bank_state["bank"], bank_state["reg"])] = val
+                    reg_values[(bank_state["bank"], bank_state["reg"])] = val
+
+            def inb(self, _port):
+                return reg_values.get((bank_state["bank"], bank_state["reg"]), 0)
+
+            def close(self):
+                pass
+
+        ctrl = object.__new__(hardwareid.RawSuperIoController)
+        ctrl.identity = nct_ident
+        ctrl.kind = "nct6775"
+        ctrl.io = NctFakePort().open(0x295, 2)
+        ctrl._bank = None
+        ctrl.write_enable(4, 1)
+        ctrl.write_duty(4, 180)
+        ctrl.write_enable(7, 1)
+        ctrl.write_duty(7, 210)
+        self.assertEqual(written_regs.get((0x08, 0x02)), 0x00)
+        self.assertEqual(written_regs.get((0x08, 0x09)), 180)
+        self.assertEqual(written_regs.get((0x0b, 0x02)), 0x00)
+        self.assertEqual(written_regs.get((0x0b, 0x09)), 210)
+        # Never touch banks 4-7 for PWM4-PWM7 control/duty.
+        for bad_bank in (0x04, 0x05, 0x06, 0x07):
+            self.assertNotIn((bad_bank, 0x02), written_regs)
+            self.assertNotIn((bad_bank, 0x09), written_regs)
+        self.assertEqual(ctrl.read_rpm(7), 1500)
+        self.assertEqual(ctrl.read_temp_sel(4), 16)
+
+        # 2) IT8613E reg27 pinmux: BIT(3)=0x08 disables PWM5, BIT(6)=0x40 disables PWM3.
+        for reg27, expected in (
+            (0x08, (1, 2, 3)),  # PWM5 (idx 4) skipped; PWM3 (idx 2) kept
+            (0x40, (1, 3, 4)),  # PWM3 (idx 2) skipped; PWM5 (idx 4) kept
+        ):
+            class PinmuxPort:
+                regs = {0x07: 0, 0x20: 0x86, 0x21: 0x13, 0x22: 0x10,
+                        0x27: reg27, 0x29: 0x00, 0x2a: 0x01, 0x30: 0x01,
+                        0x60: 0x0a, 0x61: 0x00}
+                def __init__(self):
+                    self.sel = 0
+                def outb(self, port, val):
+                    if port == 0x2e:
+                        self.sel = val
+                def inb(self, _port):
+                    return self.regs.get(self.sel, 0)
+            ident = hardwareid._probe_ite(PinmuxPort(), 0x2e)
+            self.assertEqual(ident.pwm_indices, expected)
+
+        # 3) IT8622E uses IT87_REG_PWM_8665 (0x1e/0x1f for PWM4/PWM5).
+        it8622_ctrl = object.__new__(hardwareid.RawSuperIoController)
+        it8622_ctrl.identity = hardwareid.SuperIoIdentity(
+            config_port=0x2e, vendor="ITE", chip_id=0x8622, model="IT8622E",
+            profile_key="it87", driver="it87", ldn=0x04, io_base=0x290,
+            enabled=True, raw_kind="it87", pwm_count=5, rpm16=True,
+        )
+        it8622_ctrl.kind = "it87"
+        self.assertEqual(it8622_ctrl._it_control_register(4), 0x1e)
+        self.assertEqual(it8622_ctrl._it_control_register(5), 0x1f)
+
+        # 4) Legacy 8-bit IT87 IT_FAN_DIV decoding for FAN1/FAN2/FAN3 and 0xff overflow.
+        leg_regs = {0x0b: 0x51, 0x0d: 100, 0x0e: 100, 0x0f: 100}  # div: 2, 4, 8
+        leg_ctrl = object.__new__(hardwareid.RawSuperIoController)
+        leg_ctrl.identity = hardwareid.SuperIoIdentity(
+            config_port=0x2e, vendor="ITE", chip_id=0x8712, model="IT8712F",
+            profile_key="it87", driver="it87", ldn=0x04, io_base=0x290,
+            enabled=True, raw_kind="it87", pwm_count=3, rpm16=False,
+        )
+        leg_ctrl.kind = "it87"
+        leg_ctrl._it_read = lambda reg: leg_regs[reg]
+        self.assertEqual(leg_ctrl.read_rpm(1), 1350000 // (100 * 2))
+        self.assertEqual(leg_ctrl.read_rpm(2), 1350000 // (100 * 4))
+        self.assertEqual(leg_ctrl.read_rpm(3), 1350000 // (100 * 8))
+        leg_regs[0x0d] = 0xff
+        self.assertIsNone(leg_ctrl.read_rpm(1))
+
+    def test_diagnostics_export_never_closes_live_raw_controller(self):
+        source = fanhardware.RawControllerSource(
+            mock.Mock(raw_kind="it8613", config_port=0x2e, model="IT8613E", io_base=0x290),
+            fanhardware.profile_for("it87"),
+        )
+        source.backend = mock.Mock()
+        saved_active = fanhardware._ACTIVE_CONTROLLER
+        saved_inv = fanhardware._HARDWARE_INVENTORY
+        try:
+            fanhardware._ACTIVE_CONTROLLER = source
+            fanhardware._HARDWARE_INVENTORY = {"superio": {"devices": [], "problems": []}}
+            out = []
+            ctx = {
+                "status": {
+                    "chip": "IT8613E",
+                    "driver_mode": "software",
+                    "driver_mode_label": "软件驱动",
+                    "controller": fanhardware.profile_for("it87").as_dict(),
+                },
+                "active_identity": {
+                    "raw_kind": "it8613",
+                    "config_port": "0x2e",
+                    "control_interface": "raw-superio",
+                },
+                "hardware": {"hardware_inventory": {}},
+                "channels": [],
+                "controllable_fan_controller_count": 1,
+            }
+            with mock.patch.object(fanhardware, "hwmon_nodes", return_value=[]), \
+                    mock.patch.object(fanhardware, "find_controller", side_effect=AssertionError("must not reprobe")):
+                fandiag._hwmon_section(ctx, out, [])
+            self.assertFalse(source._closed)
+            source.write_duty(2, 128)
+            source.backend.write_duty.assert_called_once_with(2, 128)
+        finally:
+            fanhardware._ACTIVE_CONTROLLER = saved_active
+            fanhardware._HARDWARE_INVENTORY = saved_inv
+
+    def test_disabled_daemon_does_not_claim_and_it87_auto_falls_back_to_full_speed(self):
+        with tempfile.TemporaryDirectory() as td:
+            c = fancontrold.Controller(os.path.join(td, "config.json"), lambda _m: None)
+            c.ownership_path = os.path.join(td, "fan-ownership.json")
+            ch = mock.Mock(
+                index=1, controllable=True, enable_supported=True,
+                enable=1, duty=120, profile=fanhardware.profile_for("it87"),
+            )
+            ch.set_auto.side_effect = OSError(errno.EINVAL, "auto unsupported")
+            c.channels = {1: ch}
+            c.config = fanconfig.normalise({
+                "enabled": False,
+                "sources": {"hdd": False},
+                "fans": [{"channel": 1, "mode": "curve"}],
+            })
+            with mock.patch.object(fanhardware, "read_cpu", return_value=(40.0, "CPU")):
+                c.tick()
+            # Disabled daemon must not touch unowned hardware or create ownership journal.
+            ch.write_enable.assert_not_called()
+            ch.write_duty.assert_not_called()
+            ch.set_auto.assert_not_called()
+            self.assertFalse(os.path.exists(c.ownership_path))
+
+            # Explicit mode="auto" on IT87 when set_auto() fails falls back to full speed.
+            c.config["enabled"] = True
+            c.config["fans"][0]["mode"] = "auto"
+            c.applied.clear()
+            with mock.patch.object(fanhardware, "read_cpu", return_value=(40.0, "CPU")), \
+                    mock.patch.object(fanhardware, "read_text", return_value=str(uuid.uuid4())):
+                c.tick()
+            ch.write_duty.assert_called_with(255)
+
+    def test_source_list_preserves_hba_errors_and_reset_hba_accepts_aux_prefix(self):
+        fanhardware._reset_hba_registry(clear=True)
+        self.addCleanup(fanhardware._reset_hba_registry, clear=True)
+        sensor = fanhardware._get_or_create_hba_sensor(
+            ("/dev/mpt3ctl", 0), "hba:mpt3sas0:temp1", "/dev/mpt3ctl", "mpt3sas", 0, "阵列卡 SAS3008",
+        )
+        with sensor._lock:
+            sensor._trip_circuit_breaker_locked("ENODATA tripped", time.monotonic())
+        c = fancontrold.Controller(None, lambda _m: None)
+        c.aux = [sensor]
+        c.config = fanconfig.normalise({"sources": {"aux": {"aux:hba:mpt3sas0:temp1": True}}})
+        items = {item["key"]: item for item in c.source_list()}
+        self.assertEqual(items["aux:hba:mpt3sas0:temp1"].get("disabled_reason"), "ENODATA tripped")
+        self.assertEqual(items["aux:hba:mpt3sas0:temp1"].get("last_error"), "ENODATA tripped")
+
+        handler = object.__new__(fancontrold.Handler)
+        handler.server = mock.Mock(controller=c)
+        handler.authorise = lambda: None
+        handler._relative = lambda: "/api/action"
+        handler._read_body = lambda: b'{"action":"reset-hba","id":"aux:hba:mpt3sas0:temp1"}'
+        handler._json = mock.Mock()
+        with mock.patch.object(c, "hardware_info", return_value={}), \
+                mock.patch.object(sensor, "temperature") as kick:
+            handler.do_POST()
+        self.assertIsNone(sensor.disabled_reason)
+        kick.assert_called_once()
+        self.assertEqual(handler._json.call_args[0][0]["reset"], 1)
+
+    def test_hwmon_controller_never_hijacks_gpu_and_smartctl_decodes_packed_temp(self):
+        with tempfile.TemporaryDirectory() as td:
+            gpu_hw = os.path.join(td, "hwmon0")
+            os.makedirs(gpu_hw)
+            with open(os.path.join(gpu_hw, "pwm1"), "w") as fh:
+                fh.write("128\n")
+            with mock.patch.object(fanhardware, "hwmon_nodes", return_value=[(gpu_hw, "amdgpu")]):
+                self.assertEqual(fanhardware.hwmon_controller(), (None, None, None))
+
+        packed = json.dumps({
+            "ata_smart_attributes": {
+                "table": [
+                    {"name": "Temperature_Celsius", "raw": {"value": 0x003000140024}}
+                ]
+            }
+        }).encode("utf-8")
+        with mock.patch.object(fanhardware.shutil, "which", return_value="/usr/sbin/smartctl"), \
+                mock.patch.object(fanhardware.os.path, "exists", return_value=True), \
+                mock.patch.object(fanhardware.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=packed)):
+            self.assertEqual(fanhardware.smartctl_temperature("sda"), 36)
+
+    def test_disk_discovery_handles_none_block_name_and_profile_prefixes(self):
+        self.assertIsNotNone(fanhardware.profile_for("nct6116"))
+        self.assertEqual(fanhardware.profile_for("nct6116").key, "nct6775")
+        self.assertIsNotNone(fanhardware.profile_for("it8622"))
+        self.assertEqual(fanhardware.profile_for("it8622").key, "it87")
+
+        d1 = fanhardware.DiskSensor(None, "/sys/class/hwmon/hwmon9", "nvme", "nvme")
+        d2 = fanhardware.DiskSensor("sda", "/sys/class/hwmon/hwmon8", "drivetemp", "sda")
+        with mock.patch.object(d1, "temperature", return_value=42.0), \
+                mock.patch.object(d2, "temperature", return_value=42.0):
+            temp, detail = fanhardware.read_hdd([d1, d2])
+            self.assertEqual(temp, 42.0)
+            self.assertIn("2 disk(s)", detail)
+
+    def test_restore_channel_write_order_and_nct_bank_write_always(self):
+        ops = []
+
+        class OrderChannel:
+            index = 1
+            enable_supported = True
+            profile = fanhardware.profile_for("it87")
+
+            def write_enable(self, val):
+                ops.append(("enable", val))
+
+            def write_duty(self, val):
+                ops.append(("duty", val))
+
+        fanhardware.restore_channel(OrderChannel(), (1, 150))
+        self.assertEqual(ops, [("enable", 1), ("duty", 150)])
+
+        ops.clear()
+
+        class AutoRestoreChannel(OrderChannel):
+            def write_duty(self, val):
+                ops.append(("duty", val))
+                raise OSError(errno.EINVAL, "busy")
+
+        fanhardware.restore_channel(AutoRestoreChannel(), (2, 150))
+        self.assertEqual(ops, [("duty", 150), ("enable", 2)])
+
+        # NCT6775 _nct_set_bank must always write 0x4e even on repeated same-bank access,
+        # read_rpm filters 0xffff, and write_enable accepts modes 0..5.
+        writes = []
+        nct = object.__new__(hardwareid.RawSuperIoController)
+        nct.kind = "nct6775"
+        nct.identity = mock.Mock(pwm_count=7)
+        nct._bank = 1
+        nct.io = mock.Mock(base=0x295)
+        nct.io.outb.side_effect = lambda p, v: writes.append((p, v))
+        nct.io.inb.return_value = 0xff
+        self.assertIsNone(nct.read_rpm(1))
+        writes.clear()
+        nct._nct_set_bank(0x109)
+        nct._nct_set_bank(0x109)
+        self.assertEqual(writes.count((0x295, 0x4e)), 2)
+        nct.io.inb.return_value = 0x05
+        nct.write_enable(1, 2)  # Thermal Cruise (mode=1)
+        nct.write_enable(1, 0)  # Full speed (mode=0 + duty=255)
+
+    def test_config_and_http_reject_non_dict_nan_inf_duplicate_channels_and_nul(self):
+        # Duplicate channels & non-positive channels & NaN/Inf in fanconfig.normalise
+        cfg = fanconfig.normalise({
+            "interval": float("inf"),
+            "probe": {"at": float("nan"), "results": 123},
+            "fans": [
+                {"channel": 0, "manual_duty": 50},
+                {"channel": 1, "manual_duty": 60, "points": [[float("nan"), 50], [30, 20], [70, 100]]},
+                {"channel": 1, "manual_duty": 200},
+            ],
+        })
+        self.assertEqual(cfg["interval"], 3)
+        self.assertIsNone(cfg["probe"]["at"])
+        self.assertEqual(cfg["probe"]["results"], [])
+        self.assertEqual([f["channel"] for f in cfg["fans"]], [1])
+        self.assertEqual(cfg["fans"][0]["manual_duty"], 60)
+        self.assertEqual(cfg["fans"][0]["points"], [[30.0, 20.0], [70.0, 100.0]])
+
+        # HTTP server rejects non-dict JSON, NaN/1e309, NUL static path, partial Unix gateway headers
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = fancontrold.Controller(os.path.join(td, "config.json"), lambda _m: None)
+            ctrl.config = fanconfig.build_default_config([], setup_complete=True)
+            srv = fancontrold.ThreadingHTTPServer(("127.0.0.1", 0), fancontrold.Handler)
+            srv.controller = ctrl
+            srv.diagnostics = fandiag.DiagnosticStore(os.path.join(td, "diag"), "niufan", "0.0.0", paths={"var": td})
+            srv.log = lambda _m: None
+            srv.ui_dir = os.path.join(ROOT, "package", "app", "ui")
+            srv.gateway_prefix = "/app/niufan"
+            srv.base_path = "/"
+            srv.require_admin = True
+            srv.bind_host = "127.0.0.1"
+            srv.auth_token = "tok"
+            srv.allow_remote_debug = False
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                hdrs = {"Authorization": "Bearer tok", "Content-Type": "application/json"}
+                for path, body in (
+                    ("/api/config", b"null"),
+                    ("/api/config", b"[]"),
+                    ("/api/action", b"[1]"),
+                    ("/api/config", b'{"interval": NaN}'),
+                    ("/api/setup", b'{"channels": [1e309]}'),
+                ):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request("POST", path, body=body, headers=hdrs)
+                    resp = conn.getresponse()
+                    resp.read()
+                    conn.close()
+                    self.assertEqual(resp.status, 400, (path, body))
+
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/index.html%00", headers=hdrs)
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                self.assertEqual(resp.status, 403)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+        # Partial gateway headers on Unix socket (X-Trim-Isadmin: 0 without X-Trim-Userid) must be denied.
+        h = object.__new__(fancontrold.Handler)
+        h.server = mock.Mock(require_admin=True, controller=mock.Mock())
+        h.headers = {"X-Trim-Isadmin": "0"}
+        h._is_unix_socket_server = lambda: True
+        self.assertIsNotNone(h.authorise())
+        self.assertIsNotNone(h.authorise_diagnostics())
+
+    def test_restore_auto_restores_hardware_even_if_config_save_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            c = fancontrold.Controller(os.path.join(td, "config.json"), lambda _m: None)
+            ch = _NoEnableChannel()
+            ch.controllable = True
+            c.channels = {1: ch}
+            c.config = fanconfig.normalise({"enabled": True, "fans": [{"channel": 1}]})
+            with mock.patch.object(fanconfig, "save", side_effect=OSError(errno.ENOSPC, "full")):
+                with self.assertRaises(OSError):
+                    c.restore_auto()
+            self.assertFalse(c.config["enabled"])
+            self.assertEqual(ch.duties, [255])
+
+    def test_fandiag_redacts_bare_hdd_devices_and_gpu_uuid(self):
+        safe = fandiag.sanitise({
+            "sources": {
+                "hdd_devices": [
+                    "ata-WDC_WD40EFRX_WD-WCC7K1234567",
+                    "RAWSERIAL9876543210",
+                ],
+            }
+        })
+        joined = json.dumps(safe, ensure_ascii=False)
+        self.assertNotIn("WCC7K1234567", joined)
+        self.assertNotIn("RAWSERIAL9876543210", joined)
+
+        out = []
+        with mock.patch.object(
+            fandiag, "run_command",
+            side_effect=lambda parts, _e=None: (
+                "GPU 0: NVIDIA RTX (UUID: GPU-12345678-aaaa-bbbb-cccc-1234567890ab)"
+                if parts[0] == "nvidia-smi" else None
+            ),
+        ):
+            fandiag._gpu_section({}, out, [])
+        gpu_text = "".join(out)
+        self.assertNotIn("GPU-12345678-aaaa-bbbb-cccc-1234567890ab", gpu_text)
+        self.assertIn("sha256:", gpu_text)
+
+    def test_partial_channel_detection_preserves_unmapped_fans_on_disk(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "config.json")
+            original_cfg = fanconfig.normalise({
+                "setup_complete": True,
+                "fingerprint": {"cpu": ["TestCPU"], "channels": ["CH1", "CH2"]},
+                "fans": [
+                    {"channel": 1, "name": "CPU_FAN"},
+                    {"channel": 2, "name": "CASE_FAN"},
+                ],
+            })
+            fanconfig.save(cfg_path, original_cfg)
+            c = fancontrold.Controller(cfg_path, lambda _m: None)
+            ch1 = _NoEnableChannel()
+            ch1.index, ch1.controllable, ch1.present = 1, True, True
+            c.channels = {1: ch1}
+            with mock.patch.object(fanhardware, "cpu_model", return_value="TestCPU"):
+                c.load_config()
+            on_disk = fanconfig.load(cfg_path, None, None)
+            self.assertFalse(on_disk["setup_complete"])
+            self.assertEqual([f["channel"] for f in on_disk["fans"]], [1, 2])
+
+    def test_scan_superio_respects_cross_process_hardware_lock(self):
+        opened = []
+
+        class TrackingPortIO:
+            @classmethod
+            def available_reason(cls):
+                return None
+
+            def open(self, base, length=2):
+                opened.append((base, length))
+                return self
+
+            def inb(self, _port):
+                return 0xff
+
+            def outb(self, _port, _value):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = os.path.join(td, "niufan-hardware.lock")
+            with mock.patch.object(
+                hardwareid.RawSuperIoController, "_default_lock_root",
+                return_value=td,
+            ), mock.patch.object(hardwareid, "PortIO", TrackingPortIO):
+                holder = hardwareid._acquire_hardware_lock(lock_path)
+                try:
+                    result = hardwareid.scan_superio()
+                finally:
+                    holder.close()
+                self.assertEqual(opened, [])
+                self.assertEqual(result["devices"], [])
+                self.assertTrue(any("另一个硬件控制进程" in p for p in result["problems"]))
+
+                result_after = hardwareid.scan_superio()
+                self.assertEqual(opened, [(0x2e, 2), (0x4e, 2)])
+                self.assertEqual(result_after["problems"], [])
+
+    def test_probe_channels_stops_early_and_restores_on_stop_event(self):
+        restored = []
+        stop = threading.Event()
+
+        class SlowChannel:
+            index = 1
+            controllable = True
+            enable_supported = True
+            profile = fanhardware.profile_for("nct6775")
+            mode = 1
+            temp_sel = None
+            temp_sel_label = None
+            enable = 5
+            duty = 90
+            rpm = 1200
+
+            def write_enable(self, value):
+                self.enable = value
+                restored.append(("enable", value))
+
+            def write_duty(self, value):
+                self.duty = value
+                restored.append(("duty", value))
+
+        ch = SlowChannel()
+        timer = threading.Timer(0.05, stop.set)
+        timer.start()
+        started = time.monotonic()
+        try:
+            fanhardware.probe_channels(
+                [ch], high_settle=10.0, low_settle=10.0, window=5.0,
+                stop_event=stop,
+            )
+        finally:
+            timer.cancel()
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(ch.enable, 5)
+        self.assertEqual(ch.duty, 90)
+        self.assertIn(("enable", 5), restored)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])

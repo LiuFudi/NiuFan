@@ -142,11 +142,11 @@ mv -f "$BUILT" "$ARTIFACT"
 #    produced and verified its own (《通用开发规范》3.1).
 KEEP="${APPNAME}-${VERSION}-${ARCH}-${SYSTEM}.fpk ${APPNAME}-${VERSION}-source.tar.gz ${APPNAME}-${VERSION}-source.zip SHA256SUMS"
 for file in "$DIST"/*; do
-    [ -e "$file" ] || continue
+    [ -e "$file" ] || [ -L "$file" ] || continue
     case " $KEEP " in
         *" $(basename "$file") "*) ;;
         *) echo "build-fpk: 清理旧产物 $(basename "$file")"
-           rm -f "$file" ;;
+           rm -rf "$file" ;;
     esac
 done
 

@@ -15,7 +15,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APPDEST="${TRIM_APPDEST:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 PKGVAR="${TRIM_PKGVAR:-${APPDEST}/var}"
 
-if [ -f "$PKGVAR/fan-ownership.json" ]; then
+if [ -f "$PKGVAR/fan-ownership.json" ] && [ -r "${APPDEST}/server/fancontrold.py" ]; then
     "${SCRIPT_DIR}/main" stop || exit 1
 fi
 

@@ -345,12 +345,11 @@ input[type="range"] { width: 100%; accent-color: var(--accent); margin: 0; }
   z-index: 60;
   /* Leave the sticky top bar (z-index 70) and the floating #alert (76px,
      z-index 90) unobstructed. */
-  padding-top: 136px;
+  padding: 136px 20px 20px;
   box-sizing: border-box;
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 20px;
   background: rgba(8, 12, 20, .55);
   backdrop-filter: blur(2px);
 }

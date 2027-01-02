@@ -24,7 +24,10 @@ import errno
 import glob
 import os
 import platform
+import threading
 from dataclasses import dataclass
+
+_SUPERIO_PORT_LOCK = threading.Lock()
 
 try:
     import fcntl
@@ -164,16 +167,18 @@ class PortIO:
         try:
             libc = ctypes.CDLL(None, use_errno=True)
             ioperm = libc.ioperm
-            ioperm.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_int)
+            inb = libc.inb
+            outb = libc.outb
+            ioperm.argtypes = (ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int)
             ioperm.restype = ctypes.c_int
+            inb.argtypes = (ctypes.c_ushort,)
+            inb.restype = ctypes.c_ubyte
+            outb.argtypes = (ctypes.c_ubyte, ctypes.c_ushort)
+            outb.restype = None
             if ioperm(base, length, 1) == 0:
                 self._libc = libc
-                self._inb = libc.inb
-                self._outb = libc.outb
-                self._inb.argtypes = (ctypes.c_ushort,)
-                self._inb.restype = ctypes.c_ubyte
-                self._outb.argtypes = (ctypes.c_ubyte, ctypes.c_ushort)
-                self._outb.restype = None
+                self._inb = inb
+                self._outb = outb
                 self.method = "ioperm"
         except (AttributeError, OSError):
             pass
@@ -193,6 +198,8 @@ class PortIO:
     def inb(self, port):
         if self.method == "ioperm":
             return int(self._inb(port))
+        if self._fd is None:
+            raise PortAccessError("端口 I/O 尚未打开或已关闭")
         os.lseek(self._fd, port, os.SEEK_SET)
         value = os.read(self._fd, 1)
         if len(value) != 1:
@@ -203,6 +210,8 @@ class PortIO:
         if self.method == "ioperm":
             self._outb(int(value) & 0xff, port)
             return
+        if self._fd is None:
+            raise PortAccessError("端口 I/O 尚未打开或已关闭")
         os.lseek(self._fd, port, os.SEEK_SET)
         written = os.write(self._fd, bytes((int(value) & 0xff,)))
         if written != 1:
@@ -499,9 +508,9 @@ def _probe_ite(io, config_port):
             reg2a = io.inb(config_port + 1)
             skip_pwm = 0x01  # IT8613E does not expose PWM1.
             if reg27 & 0x08:
-                skip_pwm |= 0x04
+                skip_pwm |= 0x10  # BIT(3) disables PWM5 (it87.c)
             if reg27 & 0x40:
-                skip_pwm |= 0x10
+                skip_pwm |= 0x04  # BIT(6) disables PWM3 (it87.c)
             if reg29 & 0x02:
                 skip_pwm |= 0x02
             if not (reg2a & 0x01) or (reg29 & 0x80):
@@ -730,6 +739,54 @@ def _probe_sch56xx(io, config_port):
         io.outb(config_port, 0xaa)
 
 
+def _acquire_hardware_lock(lock_path):
+    """Acquire the exclusive non-blocking cross-process Super-I/O lock."""
+    if fcntl is None:
+        raise PortAccessError("当前 Python 没有 fcntl，不能安全启用直接 I/O")
+    fd = None
+    lock_file = None
+    try:
+        lock_dir = os.path.dirname(os.path.abspath(lock_path))
+        os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+        st = os.lstat(lock_dir)
+        import stat as _stat
+        if not _stat.S_ISDIR(st.st_mode):
+            raise PortAccessError("锁目录不是真实目录：%s" % lock_dir)
+        if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+            raise PortAccessError("锁目录归属异常：%s" % lock_dir)
+        if lock_dir.startswith("/tmp/"):
+            os.chmod(lock_dir, 0o700)
+        flags = (
+            os.O_CREAT
+            | os.O_RDWR
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        fd = os.open(lock_path, flags, 0o600)
+        lock_file = os.fdopen(fd, "a+")
+        fd = None
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return lock_file
+    except PortAccessError:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if lock_file is not None:
+            lock_file.close()
+        raise
+    except OSError as exc:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if lock_file is not None:
+            lock_file.close()
+        raise PortAccessError("另一个硬件控制进程正在运行：%s" % exc) from exc
+
+
 def scan_superio():
     """Read the IDs of supported Super-I/O fan controllers."""
     result = {"devices": [], "problems": []}
@@ -738,25 +795,36 @@ def scan_superio():
         result["problems"].append(reason)
         return result
 
-    for config_port in (0x2e, 0x4e):
+    with _SUPERIO_PORT_LOCK:
+        lock_path = os.path.join(
+            RawSuperIoController._default_lock_root(), "niufan-hardware.lock")
         try:
-            with PortIO().open(config_port, 2) as io:
-                for probe in (_probe_nuvoton, _probe_ite, _probe_fintek,
-                              _probe_winbond, _probe_winbond_legacy,
-                              _probe_sch56xx):
-                    try:
-                        found = probe(io, config_port)
-                    except (OSError, PortAccessError) as exc:
-                        result["problems"].append(
-                            "0x%02x %s 探测失败：%s"
-                            % (config_port, probe.__name__, exc))
-                        continue
-                    if found is not None:
-                        result["devices"].append(found)
-                        break
-        except (OSError, PortAccessError) as exc:
-            result["problems"].append("SuperIO 0x%02x 不可访问：%s"
-                                      % (config_port, exc))
+            lock_file = _acquire_hardware_lock(lock_path)
+        except PortAccessError as exc:
+            result["problems"].append(str(exc))
+            return result
+        try:
+            for config_port in (0x2e, 0x4e):
+                try:
+                    with PortIO().open(config_port, 2) as io:
+                        for probe in (_probe_nuvoton, _probe_ite, _probe_fintek,
+                                      _probe_winbond, _probe_winbond_legacy,
+                                      _probe_sch56xx):
+                            try:
+                                found = probe(io, config_port)
+                            except (OSError, PortAccessError) as exc:
+                                result["problems"].append(
+                                    "0x%02x %s 探测失败：%s"
+                                    % (config_port, probe.__name__, exc))
+                                continue
+                            if found is not None:
+                                result["devices"].append(found)
+                                break
+                except (OSError, PortAccessError) as exc:
+                    result["problems"].append("SuperIO 0x%02x 不可访问：%s"
+                                              % (config_port, exc))
+        finally:
+            lock_file.close()
     return result
 
 
@@ -819,21 +887,25 @@ class RawSuperIoController:
     during setup is restored on :meth:`close`.
     """
 
-    NCT_FAN_MODE = 0x102
-    NCT_PWM = 0x109
-    NCT_FAN = 0x4c0
-    NCT_TEMP_SEL = 0x100
+    # Mirror Linux drivers/hwmon/nct6775-core.c: CH4-CH7 live in banks 8-B
+    # (banks 4-7 hold sensors/tachometers), and FAN7 RPM is at 0x4ce.
+    NCT_FAN_MODE = (0x102, 0x202, 0x302, 0x802, 0x902, 0xa02, 0xb02)
+    NCT_PWM = (0x109, 0x209, 0x309, 0x809, 0x909, 0xa09, 0xb09)
+    NCT_FAN = (0x4c0, 0x4c2, 0x4c4, 0x4c6, 0x4c8, 0x4ca, 0x4ce)
+    NCT_TEMP_SEL = (0x100, 0x200, 0x300, 0x800, 0x900, 0xa00, 0xb00)
     NCT_BANK = 0x4e
     IT_PME = 0x04
     IT_CONFIG = 0x00
     IT_FAN_MAIN_CTRL = 0x13
     IT_FAN_CTL = 0x14
     IT_PWM = (0x15, 0x16, 0x17, 0x7f, 0xa7, 0xaf)
-    IT8613_PWM = (0x15, 0x16, 0x17, 0x1e, 0x1f)
+    IT8613_PWM = (0x15, 0x16, 0x17, 0x1e, 0x1f, 0x92)
     IT_PWM_DUTY = (0x63, 0x6b, 0x73, 0x7b, 0xa3, 0xab)
     IT_FAN = (0x0d, 0x0e, 0x0f, 0x80, 0x82, 0x4c)
     IT_FAN_X = (0x18, 0x19, 0x1a, 0x81, 0x83, 0x4d)
     IT_FAN_DIV = 0x0b
+    IT_FAN_16BIT = 0x0c
+    IT_OPT_16BIT_IDS = frozenset({0x8716, 0x8718, 0x8720, 0x8726, 0x8781, 0x8782, 0x8783})
 
     def __init__(self, identity, profile):
         self.identity = identity
@@ -858,33 +930,7 @@ class RawSuperIoController:
         return "/tmp/niufan"
 
     def _lock(self):
-        if fcntl is None:
-            raise PortAccessError("当前 Python 没有 fcntl，不能安全启用直接 I/O")
-        try:
-            lock_dir = os.path.dirname(os.path.abspath(self._lock_path))
-            os.makedirs(lock_dir, mode=0o700, exist_ok=True)
-            st = os.lstat(lock_dir)
-            import stat as _stat
-            if not _stat.S_ISDIR(st.st_mode):
-                raise PortAccessError("锁目录不是真实目录：%s" % lock_dir)
-            if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
-                raise PortAccessError("锁目录归属异常：%s" % lock_dir)
-            if lock_dir.startswith("/tmp/"):
-                os.chmod(lock_dir, 0o700)
-            flags = (
-                os.O_CREAT
-                | os.O_RDWR
-                | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_CLOEXEC", 0)
-            )
-            fd = os.open(self._lock_path, flags, 0o600)
-            self._lock_file = os.fdopen(fd, "a+")
-            fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            if self._lock_file:
-                self._lock_file.close()
-                self._lock_file = None
-            raise PortAccessError("另一个硬件控制进程正在运行：%s" % exc) from exc
+        self._lock_file = _acquire_hardware_lock(self._lock_path)
 
     def _enter_config(self, io):
         port = self.identity.config_port
@@ -940,11 +986,12 @@ class RawSuperIoController:
             raise
 
     def _nct_set_bank(self, register):
+        # Always write the bank register: BIOS/ACPI can switch banks between
+        # accesses on boards with ACPI Super-I/O resource conflicts.
         bank = (register >> 8) & 0xff
-        if self._bank != bank:
-            self.io.outb(self.io.base, self.NCT_BANK)
-            self.io.outb(self.io.base + 1, bank)
-            self._bank = bank
+        self.io.outb(self.io.base, self.NCT_BANK)
+        self.io.outb(self.io.base + 1, bank)
+        self._bank = bank
 
     def _nct_read(self, register):
         self._nct_set_bank(register)
@@ -975,7 +1022,7 @@ class RawSuperIoController:
 
     def _it_control_register(self, index):
         slot = self._it_slot(index)
-        if self.kind == "it8613":
+        if self.kind == "it8613" or self.identity.chip_id == 0x8622:
             return self.IT8613_PWM[slot]
         return self.IT_PWM[slot]
 
@@ -985,21 +1032,37 @@ class RawSuperIoController:
                 slot = int(index) - 1
                 if slot < 0 or slot >= self.identity.pwm_count:
                     return None
-                return self._nct_read_word(self.NCT_FAN + slot * 2) or None
+                raw = self._nct_read_word(self.NCT_FAN[slot])
+                return None if raw in (0, 0xffff) else raw
             slot = self._it_slot(index)
             low = self._it_read(self.IT_FAN[slot])
-            if self.identity.rpm16:
+            use_16bit = bool(self.identity.rpm16)
+            if (not use_16bit and slot < 3
+                    and self.identity.chip_id in self.IT_OPT_16BIT_IDS):
+                use_16bit = bool(self._it_read(self.IT_FAN_16BIT) & (1 << slot))
+            if use_16bit:
                 raw = low | (self._it_read(self.IT_FAN_X[slot]) << 8)
                 return (1350000 // (raw * 2)) if raw not in (0, 0xffff) else None
-            div = 1 << ((self._it_read(self.IT_FAN_DIV) >> slot) & 0x07)
-            return (1350000 // (low * div)) if low else None
+            if low in (0, 0xff):
+                return None
+            div_reg = self._it_read(self.IT_FAN_DIV)
+            if slot == 0:
+                shift = div_reg & 0x07
+            elif slot == 1:
+                shift = (div_reg >> 3) & 0x07
+            elif slot == 2:
+                shift = 3 if (div_reg & 0x40) else 1
+            else:
+                return None
+            div = 1 << shift
+            return 1350000 // (low * div)
         except (OSError, IndexError, ZeroDivisionError):
             return None
 
     def read_duty(self, index):
         if self.kind == "nct6775":
             slot = self._it_slot(index)
-            return self._nct_read(self.NCT_PWM + slot * 0x100)
+            return self._nct_read(self.NCT_PWM[slot])
         slot = self._it_slot(index)
         if self.identity.rpm16:
             return self._it_read(self.IT_PWM_DUTY[slot])
@@ -1008,7 +1071,7 @@ class RawSuperIoController:
     def read_enable(self, index):
         if self.kind == "nct6775":
             slot = self._it_slot(index)
-            mode = (self._nct_read(self.NCT_FAN_MODE + slot * 0x100) >> 4) & 0x07
+            mode = (self._nct_read(self.NCT_FAN_MODE[slot]) >> 4) & 0x07
             return 0 if mode == 0 and self.read_duty(index) == 255 else mode + 1
         control = self._it_read(self._it_control_register(index))
         return 2 if control & 0x80 else 1
@@ -1020,7 +1083,7 @@ class RawSuperIoController:
         if self.kind != "nct6775":
             return None
         slot = self._it_slot(index)
-        return self._nct_read(self.NCT_TEMP_SEL + slot * 0x100) & 0x07
+        return self._nct_read(self.NCT_TEMP_SEL[slot]) & 0x1f
 
     def read_temp_sel_label(self, index):
         selector = self.read_temp_sel(index)
@@ -1032,7 +1095,7 @@ class RawSuperIoController:
         value = max(0, min(255, int(duty)))
         if self.kind == "nct6775":
             slot = self._it_slot(index)
-            self._nct_write(self.NCT_PWM + slot * 0x100, value)
+            self._nct_write(self.NCT_PWM[slot], value)
             return
         slot = self._it_slot(index)
         if self.identity.rpm16:
@@ -1043,14 +1106,16 @@ class RawSuperIoController:
     def write_enable(self, index, enable):
         value = int(enable)
         if self.kind == "nct6775":
-            mode = 0 if value == 1 else (4 if value == 5 else None)
-            if mode is None:
+            if value < 0 or value > 5:
                 raise OSError(errno.EINVAL,
-                              "NCT67xx 用户态后端只支持手动和 Smart Fan IV")
+                              "NCT67xx 用户态后端只支持模式 0-5")
             slot = self._it_slot(index)
-            register = self.NCT_FAN_MODE + slot * 0x100
+            mode = 0 if value == 0 else value - 1
+            register = self.NCT_FAN_MODE[slot]
             old = self._nct_read(register)
             self._nct_write(register, (old & 0x0f) | (mode << 4))
+            if value == 0:
+                self._nct_write(self.NCT_PWM[slot], 255)
             return
         if value not in (1, 2):
             raise OSError(errno.EINVAL,
@@ -1061,12 +1126,18 @@ class RawSuperIoController:
         if self.kind == "it8613":
             control = (control & ~0x80) if value == 1 else (control | 0x80)
             self._it_write(register, control)
+            if value == 1 and slot < 3:
+                self._it_write(
+                    self.IT_FAN_MAIN_CTRL,
+                    self._it_read(self.IT_FAN_MAIN_CTRL) | (1 << slot))
             return
         if value == 1:
             if self.identity.rpm16:
                 control &= ~0x80
                 self._it_write(register, control)
             else:
+                if control & 0x80:
+                    self._original[slot] = control
                 self._it_write(register, self.read_duty(index) >> 1)
             if slot < 3:
                 self._it_write(
@@ -1076,7 +1147,8 @@ class RawSuperIoController:
             if self.identity.rpm16:
                 self._it_write(register, control | 0x80)
             else:
-                self._it_write(register, 0x80)
+                saved = self._original.get(slot)
+                self._it_write(register, saved if saved is not None else 0x80)
 
     def close(self):
         if self._closed:

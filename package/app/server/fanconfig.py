@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import tempfile
 
@@ -105,9 +106,13 @@ def _clean_points(raw, fallback):
             if not isinstance(item, (list, tuple)) or len(item) < 2:
                 continue
             try:
+                if isinstance(item[0], bool) or isinstance(item[1], bool):
+                    continue
                 temp = float(item[0])
                 percent = float(item[1])
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if not (math.isfinite(temp) and math.isfinite(percent)):
                 continue
             points.append([max(0.0, min(120.0, temp)), max(0.0, min(100.0, percent))])
     points.sort(key=lambda p: p[0])
@@ -123,16 +128,23 @@ def _clean_calibration(raw):
     record = {}
     for key in ("duty_low", "rpm_low", "duty_high", "rpm_high",
                 "rpm_min", "rpm_max"):
+        value = raw.get(key)
+        if isinstance(value, bool):
+            return None
         try:
-            record[key] = int(raw.get(key))
-        except (TypeError, ValueError):
+            record[key] = int(value)
+        except (TypeError, ValueError, OverflowError):
             return None
     record["responsive"] = bool(raw.get("responsive"))
     record["stops"] = bool(raw.get("stops"))
-    try:
-        record["at"] = int(raw.get("at"))
-    except (TypeError, ValueError):
+    at_val = raw.get("at")
+    if isinstance(at_val, bool):
         record["at"] = None
+    else:
+        try:
+            record["at"] = int(at_val)
+        except (TypeError, ValueError, OverflowError):
+            record["at"] = None
     return record
 
 
@@ -252,16 +264,23 @@ def normalise(config, channels=None, gpu_keys=None):
 
     known = {channel.index for channel in channels} if channels else None
     fans = []
+    seen_channels = set()
     raw_fans = config.get("fans") if isinstance(config, dict) else None
     for entry in raw_fans if isinstance(raw_fans, (list, tuple)) else []:
         if not isinstance(entry, dict):
             continue
+        raw_channel = entry.get("channel")
+        if isinstance(raw_channel, bool):
+            continue
         try:
-            channel = int(entry.get("channel"))
-        except (TypeError, ValueError):
+            channel = int(raw_channel)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if channel < 1 or channel in seen_channels:
             continue
         if known is not None and channel not in known:
             continue  # header no longer exists on this machine
+        seen_channels.add(channel)
 
         mode = entry.get("mode")
         if mode not in MODES:
@@ -324,26 +343,42 @@ def _clean_probe(raw):
     stored = {"at": None, "results": []}
     if not isinstance(raw, dict):
         return stored
-    try:
-        stored["at"] = float(raw.get("at"))
-    except (TypeError, ValueError):
-        stored["at"] = None
+    at_raw = raw.get("at")
+    if not isinstance(at_raw, bool):
+        try:
+            at_val = float(at_raw)
+            stored["at"] = at_val if math.isfinite(at_val) else None
+        except (TypeError, ValueError, OverflowError):
+            stored["at"] = None
 
     def whole(entry, key):
+        value = entry.get(key)
+        if value is None or isinstance(value, bool):
+            return None
         try:
-            value = entry.get(key)
-            return None if value is None else int(round(float(value)))
-        except (TypeError, ValueError):
+            num = float(value)
+            if not math.isfinite(num):
+                return None
+            return int(round(num))
+        except (TypeError, ValueError, OverflowError):
             return None
 
     results = []
-    for entry in raw.get("results") or []:
+    seen = set()
+    raw_results = raw.get("results")
+    for entry in raw_results if isinstance(raw_results, (list, tuple)) else []:
         if not isinstance(entry, dict):
             continue
-        try:
-            channel = int(entry.get("channel"))
-        except (TypeError, ValueError):
+        raw_ch = entry.get("channel")
+        if isinstance(raw_ch, bool):
             continue
+        try:
+            channel = int(raw_ch)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if channel < 1 or channel in seen:
+            continue
+        seen.add(channel)
         results.append({
             "channel": channel,
             "rpm_high": whole(entry, "rpm_high"),
@@ -362,9 +397,13 @@ def _clean_probe(raw):
 
 
 def _clamp_int(value, low, high, fallback):
+    if isinstance(value, bool):
+        return fallback
     try:
+        if isinstance(value, float) and not math.isfinite(value):
+            return fallback
         number = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return fallback
     return max(low, min(high, number))
 
@@ -442,6 +481,8 @@ def load(path, channels=None, gpu_keys=None):
             raw = json.load(handle)
     except (OSError, ValueError):
         return None
+    if not isinstance(raw, dict):
+        return None
     return normalise(raw, channels, gpu_keys)
 
 
@@ -454,7 +495,7 @@ def save(path, config):
     )
     tmp_name = handle.name
     try:
-        json.dump(config, handle, indent=2, ensure_ascii=False)
+        json.dump(config, handle, indent=2, ensure_ascii=False, allow_nan=False)
         handle.write("\n")
         handle.flush()
         os.fsync(handle.fileno())

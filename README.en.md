@@ -294,7 +294,7 @@ A small JSON API over a Unix socket, authenticated and proxied by the fnOS gatew
 | POST | `/api/config` | validate → persist atomically → apply |
 | POST | `/api/action` | `{"action":"restore-auto"}` / `{"action":"refresh-hardware"}` |
 
-Broadcom / LSI HBA readings appear under extra temperature sources. The controller uses the IOC temperature first and falls back to board temperature. If multiple cards share a driver, a host without a reliable `unique_id` is unavailable. A busy device may reuse a good sample for up to 60 seconds. A hard error invalidates that sample. Returning control to the BIOS disables the control loop until you turn it back on.
+Broadcom / LSI HBA readings appear under extra temperature sources. When the kernel exposes a native `mpt3sas` hwmon node, NiuFan reads it directly and deduplicates it automatically; otherwise it falls back to read-only IO Unit Page 7 ioctl sampling (IOC temperature first, then board temperature). If multiple cards share a driver, a host without a reliable `unique_id` is unavailable. A busy device may reuse a good sample for up to 60 seconds. A hard error invalidates that sample. Returning control to the BIOS disables the control loop until you turn it back on.
 
 The daemon also has standalone subcommands for troubleshooting (all need root):
 
@@ -366,7 +366,7 @@ sudo appcenter-cli start niufan
 <details>
 <summary><b>RPM reads fine but changing PWM does nothing</b></summary>
 
-Run **Hardware detection → Active probe**: it measures each header at ~30 % and 100 % duty
+Run **Hardware detection → Active probe**: it measures each header at 100 % and then 0 % duty
 and, when a header reports a fan but ignores the duty cycle, it lists the reason directly.
 
 | Finding | What to do |

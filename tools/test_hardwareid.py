@@ -12,6 +12,9 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
+
+sys.dont_write_bytecode = True
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -201,21 +204,21 @@ class FakeSCH5627PortIO(FakePortIO):
 
 def scan_with(fake):
     original = hardwareid.PortIO
-    try:
-        hardwareid.PortIO = fake
-        return hardwareid.scan_superio()
-    finally:
-        hardwareid.PortIO = original
+    original_lock_root = hardwareid.RawSuperIoController._default_lock_root
+    with tempfile.TemporaryDirectory() as td:
+        try:
+            hardwareid.PortIO = fake
+            hardwareid.RawSuperIoController._default_lock_root = staticmethod(
+                lambda: td)
+            return hardwareid.scan_superio()
+        finally:
+            hardwareid.PortIO = original
+            hardwareid.RawSuperIoController._default_lock_root = original_lock_root
 
 
 def main():
     check = Check()
-    original = hardwareid.PortIO
-    try:
-        hardwareid.PortIO = FakePortIO
-        result = hardwareid.scan_superio()
-    finally:
-        hardwareid.PortIO = original
+    result = scan_with(FakePortIO)
 
     devices = result.get("devices") or []
     check.case(bool(devices), "SuperIO 探测得到芯片（%d 个端口响应）"
@@ -383,12 +386,7 @@ def main():
         check.case(fanhardware.fan_channels(nct6683_profile, source) == [],
                    "NCT6683 仅识别不控制时不枚举 raw PWM 通道")
 
-        original = hardwareid.PortIO
-        try:
-            hardwareid.PortIO = FakeIT8613PortIO
-            it8613_result = hardwareid.scan_superio()
-        finally:
-            hardwareid.PortIO = original
+        it8613_result = scan_with(FakeIT8613PortIO)
         it8613_devices = it8613_result.get("devices") or []
         check.case(bool(it8613_devices),
                    "IT8613E SuperIO 探测得到芯片")
